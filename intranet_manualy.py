@@ -1315,6 +1315,24 @@ document.addEventListener('keydown',e=>{
  e.preventDefault();
  window.parent.postMessage({typ:'manual-sipka',smer:d},location.origin);
 });
+
+// Kolečko za koncem/začátkem kapitoly přepne na další/předchozí (stejnou cestou
+// jako šipky). Platí jen točení, které na kraji začalo (pauza > 250 ms od
+// posledního) a ujelo aspoň 150 px, takže dojetí ke kraji ani setrvačnost
+// touchpadu po načtení nové kapitoly dál nepřeskočí.
+let kolCas=performance.now(),kolSmer=0,kolSuma=0;
+addEventListener('wheel',e=>{
+ if(window.parent===window||e.ctrlKey||!e.deltaY)return;
+ const s=document.scrollingElement,d=Math.sign(e.deltaY);
+ const kraj=d>0?s.scrollHeight-s.clientHeight-s.scrollTop<=2:s.scrollTop<=0;
+ if(e.timeStamp-kolCas>250){kolSmer=kraj?d:0;kolSuma=0;}
+ kolCas=e.timeStamp;
+ if(kolSmer!==d||!kraj){kolSmer=0;return;}
+ kolSuma+=Math.abs(e.deltaY)*(e.deltaMode===1?40:e.deltaMode===2?800:1);
+ if(kolSuma<150)return;
+ kolSmer=0;
+ window.parent.postMessage({typ:'manual-sipka',smer:d},location.origin);
+},{passive:true});
 '''
 
 # Globální posluchač šipek ←/→ (instaluje se jednou na okno). Událost dostane
@@ -1340,6 +1358,23 @@ if(!window.__manualSipky){window.__manualSipky=true;
  });
 }
 '''
+
+# Kolečko nad obsahem přepíná kapitoly (dolů = další, nahoru = předchozí) místo
+# posouvání seznamu. Nejvýš jedna kapitola za 150 ms a aspoň 50 px točení
+# (cvaknutí kolečka ~100 px, touchpad posílá drobné kousky). Stav visí na okně,
+# protože se obsah po každém přepnutí překreslí i s tímhle posluchačem.
+_JS_KOLECKO_OBSAH = '''(e) => {
+ if (e.ctrlKey || !e.deltaY) return;
+ e.preventDefault();
+ const k = window.__manualKolecko ??= {suma: 0, cas: 0};
+ if (e.timeStamp - k.cas < 150) return;
+ if (Math.sign(e.deltaY) !== Math.sign(k.suma)) k.suma = 0;
+ k.suma += e.deltaY * (e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 800 : 1);
+ if (Math.abs(k.suma) < 50) return;
+ emit({detail: Math.sign(k.suma)});
+ k.suma = 0;
+ k.cas = e.timeStamp;
+}'''
 
 # Word kopíruje odrážky jako odstavce se stylem mso-list a znakem odrážky
 # v <span style="mso-list:Ignore">. Prohlížeč mso-* styly při vložení zahodí,
@@ -1590,19 +1625,27 @@ def vykresli_manualy(user_id, user_name, vsechna_prava):
             ui.space()
             ui.label(f'{len(kapitoly)} kapitol').classes('text-xs text-gray-400')
         with ui.scroll_area().classes('w-full') \
-                .style('height: calc(100vh - 300px); min-height: 360px'):
+                .style('height: calc(100vh - 300px); min-height: 360px') \
+                .on('wheel', _sipka, js_handler=_JS_KOLECKO_OBSAH) as obsah:
             for nazev, indexy in casti.items():
                 with ui.expansion(nazev, value=stav['index'] in indexy) \
                         .classes('w-full text-sm') \
                         .props('dense dense-toggle switch-toggle-side'):
                     for i in indexy:
                         _radek_kapitoly(i)
+        # Překreslený seznam začíná nahoře — aktivní kapitolu posuneme doprostřed.
+        ui.run_javascript(f'''requestAnimationFrame(() => {{
+         const c = getHtmlElement({obsah.id})?.querySelector('.q-scrollarea__container');
+         const r = c?.querySelector('.manual-aktivni');
+         if (r) c.scrollTop += r.getBoundingClientRect().top - c.getBoundingClientRect().top
+                               - (c.clientHeight - r.offsetHeight) / 2;
+        }})''')
 
     def _radek_kapitoly(i: int):
         aktivni = i == stav['index']
         trida = 'w-full rounded px-2 py-1 cursor-pointer text-xs '
-        trida += ('bg-emerald-50 text-emerald-800 font-bold border-l-4 border-emerald-600'
-                  if aktivni else 'text-gray-600 hover:bg-gray-100')
+        trida += ('manual-aktivni bg-emerald-50 text-emerald-800 font-bold border-l-4 '
+                  'border-emerald-600' if aktivni else 'text-gray-600 hover:bg-gray-100')
         radek = ui.label(kapitoly[i].get('nadpis') or '').classes(trida)
         radek.on('click', lambda i=i: _otevri(i))
 
