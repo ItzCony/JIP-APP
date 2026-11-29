@@ -41,6 +41,8 @@ import intranet_logger
 GLOBAL_ACTIVE_SESSIONS: dict[str, str] = {}
 # login_token -> počet právě živých WebSocket připojení (napříč kartami i routami)
 ZIVE_PRIPOJENI: "collections.Counter[str]" = collections.Counter()
+# login_token -> (email, jmeno) relací se živým připojením (výpis na Server Status)
+ZIVE_UCTY: dict[str, tuple[str, str]] = {}
 # login_token -> asyncio.Task s odloženým odhlášením
 PENDING_LOGOUTS: dict[str, asyncio.Task] = {}
 # e-maily, kterým admin VYNUTIL odhlášení (drženo dokud se znovu nepřihlásí) —
@@ -179,6 +181,7 @@ def registruj_pripojeni(client, token: str, email: str, jmeno: str,
             return
         stav['pripojeno'] = True
         ZIVE_PRIPOJENI[token] += 1
+        ZIVE_UCTY[token] = (email, jmeno)
         # Uživatel je (zase) online → zruš případné čekající odhlášení
         # i odklad (vrátil se od Microsoftu).
         ODKLAD_ODHLASENI.pop(token, None)
@@ -192,11 +195,19 @@ def registruj_pripojeni(client, token: str, email: str, jmeno: str,
         stav['pripojeno'] = False
         if ZIVE_PRIPOJENI[token] > 0:
             ZIVE_PRIPOJENI[token] -= 1
+        if not ZIVE_PRIPOJENI[token]:
+            ZIVE_UCTY.pop(token, None)
         _naplanuj_odhlaseni(token, email, jmeno, lhuta_s)
 
     _pridej()                       # počáteční připojení této karty
     client.on_connect(_pridej)      # reconnect (idempotentní díky guardu)
     client.on_disconnect(_uber)     # výpadek / zavření karty
+
+
+def prihlaseni_uzivatele() -> list[tuple[str, str]]:
+    """(email, jmeno) relací s aspoň jedním živým připojením – stejný základ
+    jako počet „Přihlášení uživatelé“ na Server Status."""
+    return [ZIVE_UCTY[t] for t, n in list(ZIVE_PRIPOJENI.items()) if n > 0 and t in ZIVE_UCTY]
 
 
 def _naplanuj_odhlaseni(token: str, email: str, jmeno: str,

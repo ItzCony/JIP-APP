@@ -704,10 +704,10 @@ _OS = _os_popis()
 # =========================================================
 # UI — modul
 # =========================================================
-def _radek(popis: str, hodnota, barva: str = 'text-gray-800') -> None:
+def _radek(popis: str, hodnota, barva: str = 'text-gray-800') -> ui.label:
     with ui.row().classes('w-full justify-between items-center gap-2 py-0.5 border-b border-gray-100'):
         ui.label(popis).classes('text-sm text-gray-500')
-        ui.label(str(hodnota)).classes(f'text-sm font-semibold {barva} text-right')
+        return ui.label(str(hodnota)).classes(f'text-sm font-semibold {barva} text-right')
 
 
 def _mrizka(min_px: int):
@@ -801,12 +801,32 @@ async def vykresli(user_id, user_name=None, vsechna_prava=None):
                     ui.label(f'• {p}').classes('text-xs text-gray-500 leading-tight')
                 udalosti = ui.column().classes('w-full gap-0 mt-1')
 
+        # Dialog mimo karta_app – tu každá obnova maže (i s otevřeným dialogem).
+        with ui.dialog() as dlg_prihlaseni, ui.card().classes('p-6 rounded-2xl gap-3 min-w-[360px]'):
+            ui.label('👥 Přihlášení uživatelé').classes('text-xl font-bold text-gray-800')
+            seznam_prihlaseni = ui.column().classes('w-full gap-0')
+            with ui.row().classes('w-full justify-end'):
+                ui.button('Zavřít', on_click=dlg_prihlaseni.close).props('flat no-caps color=grey-7')
+
+    def _ukaz_prihlasene():
+        import intranet_obsah  # líně: těžký modul, tady jen kvůli českému řazení
+        seznam_prihlaseni.clear()
+        with seznam_prihlaseni:
+            for email, jmeno in sorted(intranet_session.prihlaseni_uzivatele(),
+                                       key=lambda u: intranet_obsah.cz_razeni(u[1] or u[0])):
+                with ui.row().classes('w-full justify-between items-center gap-6 py-1 border-b border-gray-100'):
+                    ui.label(jmeno or '—').classes('text-sm font-semibold text-gray-800')
+                    ui.label(email).classes('text-sm text-gray-500')
+        dlg_prihlaseni.open()
+
     def _karta_app(m: dict):
         karta_app.clear()
         j = m.get('jobs') or {}
         with karta_app:
             ui.label('🧩 Aplikace JIPka').classes('text-base font-semibold text-gray-800 mb-1')
-            _radek('Přihlášení uživatelé', m.get('prihlaseni', '—'))
+            _radek('Přihlášení uživatelé', m.get('prihlaseni', '—'), 'text-primary') \
+                .classes('cursor-pointer underline').tooltip('Zobrazit přihlášené uživatele') \
+                .on('click', _ukaz_prihlasene)
             _radek('Otevřená okna / WebSocket spojení', f"{m.get('klienti', '—')} / {m.get('websockety', '—')}")
             _radek('Paměť hlavního procesu', _bajty(m.get('rss_hlavni')))
             _radek(f"Paměť worker procesů ({m.get('procesu_deti', 0)})", _bajty(m.get('rss_deti')))
