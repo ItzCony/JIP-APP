@@ -40,6 +40,9 @@ from intranet_ui_utils import prekryv_kolecko
 #      ON DUPLICATE KEY UPDATE = deadlock → _DIMENZE_ZAMEK, zápis i commit uvnitř.
 _IMPORT_SOUBEZNE = 3   # každý běh drží XLSX v paměti a jedno DB spojení
 _IMPORT_SEM = asyncio.Semaphore(_IMPORT_SOUBEZNE)
+# Streamované XLSX exporty drží spojení z poolu (20) i minuty; vyčerpaný pool
+# nečeká, get_db_connection vrátí None a ostatním by dotazy tiše vrátily [].
+_EXPORT_SEM = asyncio.Semaphore(2)
 _ASM_ZAMKY = {}
 # Běžící importy napříč celým procesem: id(stav) -> stav. Drží je task na event
 # loopu, ne klient — odchod ze stránky import nezastaví, jen přijde o UI.
@@ -817,10 +820,11 @@ def _mapy():
       deaktivovaný → ASM v asm_user není (nikdo ho nevidí ani neotevře), data
                      zůstávají; šedou dlaždici vidí jen SKRYTY_ADMIN_ID
       smazaný      → ASM se smaže celé i s daty (_smaz_asm)"""
-    if time.time() - _CACHE['cas'] < _CACHE_TTL and _CACHE['asm_user']:
+    if time.time() - _CACHE['cas'] < _CACHE_TTL:
         return _CACHE['asm_user'], _CACHE['user_odd'], _CACHE['odd_users']
     inicializace_db()
     asm_user, user_odd, odd_users, neaktivni, smazana = {}, {}, {}, [], []
+    ok = False
     conn = intranet_data.get_db_connection()
     if conn:
         try:
@@ -846,11 +850,13 @@ def _mapy():
                 user_odd.setdefault(uid, set()).add(odd)
                 odd_users.setdefault(odd, set()).add(uid)
             cur.close()
+            ok = True
         except Exception as e:
             print(f'[lupa] _mapy: {e}')
         finally:
             conn.close()
-    _CACHE.update({'cas': time.time(), 'asm_user': asm_user, 'user_odd': user_odd,
+    # Prázdná lupa_asm se cachuje taky; výpadek DB ne — příští volání to zkusí znovu.
+    _CACHE.update({'cas': time.time() if ok else 0.0, 'asm_user': asm_user, 'user_odd': user_odd,
                    'odd_users': odd_users, 'neaktivni': neaktivni})
     return asm_user, user_odd, odd_users
 
@@ -1572,12 +1578,13 @@ def _filtr_sql(asm, filtr, produkt_uz_pripojen=False):
                    % ','.join(['%s'] * len(nekompletni)))
         par += nekompletni
     od, do = _obd_int(filtr.get('od')), _obd_int(filtr.get('do'))
+    # o.rok zvlášť: výraz rok*100+mesic index idx_asm_obd (asm, rok, mesic) za asm nezúží
     if od:
-        kde.append('o.rok*100+o.mesic >= %s')
-        par.append(od)
+        kde.append('o.rok >= %s AND o.rok*100+o.mesic >= %s')
+        par += [od // 100, od]
     if do:
-        kde.append('o.rok*100+o.mesic <= %s')
-        par.append(do)
+        kde.append('o.rok <= %s AND o.rok*100+o.mesic <= %s')
+        par += [do // 100, do]
     ica = [i for i in (filtr.get('ico') or []) if i]
     if ica:
         kde.append('o.ico IN (%s)' % ','.join(['%s'] * len(ica)))
@@ -1744,18 +1751,22 @@ def _rada_dealeru(asm, filtr):
     součet přes OZ je totéž a šetří druhý průchod tabulkou.
 
     Kód OZ zkrácen na první 3 znaky — varianty 635A-PLUS / 635D-PLUS
-    se sloučí pod jedno 635. Jméno = abecedně první ze skupiny."""
+    se sloučí pod jedno 635. Jméno = abecedně první ze skupiny.
+    Jména dealerů joinujeme až na měsíc × dealer, ne na každý řádek faktů."""
     kde, par, join_p = _filtr_sql(asm, filtr)
     jp = 'JOIN lupa_produkt p ON p.kod = o.kod' if join_p else ''
     return _dotaz(f"""
-        SELECT o.rok, o.mesic, LEFT(o.dealer, 3) AS dealer,
-               MIN(COALESCE(d.jmeno, o.dealer)) AS dealer_jmeno,
-               SUM(o.obrat_mj) AS mj, SUM(o.obrat_kc) AS kc
-        FROM lupa_obrat o {jp}
-        LEFT JOIN lupa_dealer d ON d.dealer = o.dealer
-        WHERE {kde}
-        GROUP BY o.rok, o.mesic, LEFT(o.dealer, 3)
-        ORDER BY o.rok, o.mesic
+        SELECT a.rok, a.mesic, LEFT(a.dealer, 3) AS dealer,
+               MIN(COALESCE(d.jmeno, a.dealer)) AS dealer_jmeno,
+               SUM(a.mj) AS mj, SUM(a.kc) AS kc
+        FROM (SELECT o.rok, o.mesic, o.dealer,
+                     SUM(o.obrat_mj) AS mj, SUM(o.obrat_kc) AS kc
+              FROM lupa_obrat o {jp}
+              WHERE {kde}
+              GROUP BY o.rok, o.mesic, o.dealer) a
+        LEFT JOIN lupa_dealer d ON d.dealer = a.dealer
+        GROUP BY a.rok, a.mesic, LEFT(a.dealer, 3)
+        ORDER BY a.rok, a.mesic
     """, par, slovnik=True)
 
 
@@ -1776,34 +1787,38 @@ def _pokryti_oz(asm, filtr):
 
 def _rada_zakazniku(asm, filtr):
     """Obrat po měsících × zákazník. Řádů je ~počet zákazníků × počet měsíců
-    (jednotky desítek tisíc) — vývoj v čase i propady dopočítáme v Pythonu."""
+    (jednotky desítek tisíc) — vývoj v čase i propady dopočítáme v Pythonu.
+    Jméno joinujeme až na výsledek agregace (viz _souhrn_odberatelu)."""
     kde, par, join_p = _filtr_sql(asm, filtr)
     jp = 'JOIN lupa_produkt p ON p.kod = o.kod' if join_p else ''
     return _dotaz(f"""
-        SELECT o.rok, o.mesic, o.ico, z.jmeno, SUM(o.obrat_kc) AS kc
-        FROM lupa_obrat o {jp}
-        LEFT JOIN lupa_zakaznik z ON z.ico = o.ico
-        WHERE {kde}
-        GROUP BY o.rok, o.mesic, o.ico, z.jmeno
-        ORDER BY o.rok, o.mesic
+        SELECT a.rok, a.mesic, a.ico, z.jmeno, a.kc
+        FROM (SELECT o.rok, o.mesic, o.ico, SUM(o.obrat_kc) AS kc
+              FROM lupa_obrat o {jp}
+              WHERE {kde}
+              GROUP BY o.rok, o.mesic, o.ico) a
+        LEFT JOIN lupa_zakaznik z ON z.ico = a.ico
+        ORDER BY a.rok, a.mesic
     """, par, slovnik=True)
 
 
 def _top_produkty(asm, filtr, limit=_TOP_POLOZEK):
-    """TOP odebrané položky za celé zvolené období."""
-    kde, par, _ = _filtr_sql(asm, filtr, produkt_uz_pripojen=True)
+    """TOP odebrané položky za celé zvolené období. Název a skupinu joinujeme
+    až na TOP výsledek, ne na každý řádek faktů."""
+    kde, par, join_p = _filtr_sql(asm, filtr)
+    jp = 'JOIN lupa_produkt p ON p.kod = o.kod' if join_p else ''
     return _dotaz(f"""
-        SELECT o.kod, p.nazev, p.dodavatel,
-               MAX(k.skupina) AS skupina,
-               COUNT(DISTINCT o.ico) AS zakazniku,
-               SUM(o.obrat_mj) AS mj, SUM(o.obrat_kc) AS kc
-        FROM lupa_obrat o
-        LEFT JOIN lupa_produkt p ON p.kod = o.kod
-        LEFT JOIN lupa_karta k ON k.kod = o.kod
-        WHERE {kde}
-        GROUP BY o.kod, p.nazev, p.dodavatel
-        ORDER BY kc DESC
-        LIMIT {int(limit)}
+        SELECT a.kod, p.nazev, p.dodavatel, k.skupina, a.zakazniku, a.mj, a.kc
+        FROM (SELECT o.kod, COUNT(DISTINCT o.ico) AS zakazniku,
+                     SUM(o.obrat_mj) AS mj, SUM(o.obrat_kc) AS kc
+              FROM lupa_obrat o {jp}
+              WHERE {kde}
+              GROUP BY o.kod
+              ORDER BY kc DESC
+              LIMIT {int(limit)}) a
+        LEFT JOIN lupa_produkt p ON p.kod = a.kod
+        LEFT JOIN lupa_karta k ON k.kod = a.kod
+        ORDER BY a.kc DESC
     """, par, slovnik=True)
 
 
@@ -2683,6 +2698,9 @@ def _vykresli_poznamky(asm, user_id, user_name, vsechna_prava):
 
 
 def _vykresli_detail(asm, user_id, user_name, vsechna_prava):
+    # Volby filtrů jednou pro všechny záložky — dřív si je každá načítala sama (11 dotazů).
+    volby = (_volby_obdobi(asm), _volby_zakazniku(asm), _volby_dodavatelu(), _volby_oz(asm))
+    _pruh_importu(asm)
     with ui.tabs().props('align=left active-color=primary indicator-color=primary') \
             .classes('w-full border-b border-gray-200') as taby:
         ui.tab('odberatele', label='📄 Lupni odběratele')
@@ -2691,11 +2709,11 @@ def _vykresli_detail(asm, user_id, user_name, vsechna_prava):
         ui.tab('poznamky', label='📝 Moje poznámky')
     with ui.tab_panels(taby, value='odberatele').classes('w-full pt-4'):
         with ui.tab_panel('odberatele'):
-            _vykresli_odberatele(asm, user_id, user_name, vsechna_prava)
+            _vykresli_odberatele(asm, user_id, user_name, vsechna_prava, volby)
         with ui.tab_panel('obraty'):
-            _vykresli_obraty(asm, user_id, user_name, vsechna_prava)
+            _vykresli_obraty(asm, user_id, user_name, vsechna_prava, volby)
         with ui.tab_panel('srovnani'):
-            _vykresli_srovnani(asm, user_id, user_name, vsechna_prava)
+            _vykresli_srovnani(asm, user_id, user_name, vsechna_prava, volby)
         with ui.tab_panel('poznamky'):
             _vykresli_poznamky(asm, user_id, user_name, vsechna_prava)
 
@@ -2791,13 +2809,10 @@ def _bez_klienta(fn):
     return obal
 
 
-def _vykresli_odberatele(asm, user_id, user_name, vsechna_prava):
+def _vykresli_odberatele(asm, user_id, user_name, vsechna_prava, volby):
     filtr_klic = f'lupa_filtr_{user_id}_{asm}'
     ulozeny = app.storage.user.get(filtr_klic) or {}
-    obdobi = _volby_obdobi(asm)
-    zak_volby = _volby_zakazniku(asm)
-    dod_volby = _volby_dodavatelu()
-    oz_volby = _volby_oz(asm)
+    obdobi, zak_volby, dod_volby, oz_volby = volby
 
     # 'vse' = co vrátila DB, 'rows' = co je vidět po přepínači sítí.
     stav = {'vse': [], 'rows': [], 'total': {}, 'filtr': {},
@@ -2806,8 +2821,6 @@ def _vykresli_odberatele(asm, user_id, user_name, vsechna_prava):
     def _zaklad_jmena(co):
         return (f'lupa_{_bezpecne_jmeno(asm)}_{co}_'
                 f'{datetime.datetime.now():%Y-%m-%d_%H%M}')
-
-    _pruh_importu(asm)
 
     with ui.row().classes('w-full items-end gap-3 mb-2 flex-wrap'):
         sel_od = _sel_obdobi('Od měsíce', obdobi, ulozeny.get('od'))
@@ -3043,8 +3056,9 @@ def _vykresli_odberatele(asm, user_id, user_name, vsechna_prava):
                                'i pár minut…', spinner=True, timeout=None)
         btn_detail.disable()
         try:
-            pocet = await asyncio.to_thread(_export_detail_na_disk, asm,
-                                            stav['filtr'], cesta)
+            async with _EXPORT_SEM:
+                pocet = await asyncio.to_thread(_export_detail_na_disk, asm,
+                                                stav['filtr'], cesta)
             _stahni_soubor(cesta, jmeno)
             ui.notify(f'Hotovo — {pocet} řádků.', type='positive')
             await asyncio.to_thread(zapis_log, user_id, user_name, 'export_xlsx_detail',
@@ -3072,16 +3086,12 @@ def _kratke_jmeno(ico, zak_volby):
     return (zak_volby.get(ico) or ico).split(' · ')[0][:24]
 
 
-def _vykresli_srovnani(asm, user_id, user_name, vsechna_prava):
+def _vykresli_srovnani(asm, user_id, user_name, vsechna_prava, volby):
     filtr_klic = f'lupa_srovnani_{user_id}_{asm}'
     ulozeny = app.storage.user.get(filtr_klic) or {}
-    obdobi = _volby_obdobi(asm)
-    zak_volby = _volby_zakazniku(asm)
-    dod_volby = _volby_dodavatelu()
+    obdobi, zak_volby, dod_volby, _ = volby
 
     stav = {'rows': [], 'filtr': {}, 'popis': '', 'jm_a': 'A', 'jm_b': 'B'}
-
-    _pruh_importu(asm)
 
     with ui.row().classes('w-full items-end gap-3 mb-2 flex-wrap'):
         sel_od = _sel_obdobi('Od měsíce', obdobi, ulozeny.get('od'))
@@ -3331,25 +3341,20 @@ def _cols_polozky_grid(rozpad):
     ]))
 
 
-def _vykresli_obraty(asm, user_id, user_name, vsechna_prava):
+def _vykresli_obraty(asm, user_id, user_name, vsechna_prava, volby):
     # Filtr sdílíme s odběrateli — je to týž pohled na táž data, jen jinak
     # vykreslený; dvě sady filtrů by uživatel jen držel v synchronizaci ručně.
     filtr_klic = f'lupa_filtr_{user_id}_{asm}'
     prah_klic = f'lupa_propad_prahy_{user_id}'
     ulozeny = app.storage.user.get(filtr_klic) or {}
     prahy = app.storage.user.get(prah_klic) or {}
-    obdobi = _volby_obdobi(asm)
-    zak_volby = _volby_zakazniku(asm)
-    dod_volby = _volby_dodavatelu()
-    oz_volby = _volby_oz(asm)
+    obdobi, zak_volby, dod_volby, oz_volby = volby
 
     stav = {'data': None, 'filtr': {}, 'popis': '', 'grid_polozky': None}
 
     def _zaklad_jmena(co):
         return (f'lupa_{_bezpecne_jmeno(asm)}_{co}_'
                 f'{datetime.datetime.now():%Y-%m-%d_%H%M}')
-
-    _pruh_importu(asm)
 
     with ui.row().classes('w-full items-end gap-3 mb-2 flex-wrap'):
         sel_od = _sel_obdobi('Od měsíce', obdobi, ulozeny.get('od'))
@@ -3987,6 +3992,7 @@ NAKUP_PREFIX = 'lupa_nakup_'
 NAKUP_SPRAVCE = 'lupa_nakup_spravce'
 _BEZ = '__bez__'                     # volba „(nespárováno)“ u dodavatele / nákupčího
 _NAKUP_ZAMEK = threading.Lock()      # import a dopárování se nesmí potkat
+_NAKUP_VOLBY_CACHE = {}               # divize/pobočky pro filtry, maže import nákupu
 _NAKUP_PAROVANI = {'import_id': None}    # nahrání DATA_POROVNANI, se kterým se párovalo
 _NAKUP_PDF_RADKU = 300               # řádků srovnání do PDF / tisku, zbytek je v Excelu
 _NAKUP_JOIN = 'FROM lupa_nakup_obrat o LEFT JOIN lupa_nakup_produkt p ON p.kod = o.kod'
@@ -4182,6 +4188,7 @@ def importuj_nakup(raw_bytes, nazev_souboru, stav=None, uzivatel=''):
                         (str(uzivatel or '')[:200], str(nazev_souboru or '')[:255],
                          vysledek['radku'], ', '.join(vysledek['obdobi'])[:1000]))
             conn.commit()
+            _NAKUP_VOLBY_CACHE.clear()
 
             stav['faze'] = 'páruji s DATA_POROVNANI'
             par = _nakup_doparuj(conn)
@@ -4550,12 +4557,16 @@ def _nakup_sel(label, mesice, hodnota):
 
 def _nakup_volby(kody):
     """Volby filtrů {hodnota: popisek}. Dodavatelé a nákupčí jen v rozsahu práv."""
-    v = {
-        'divize': {d: d for (d,) in _dotaz(
-            "SELECT DISTINCT divize FROM lupa_nakup_obrat WHERE divize <> '' ORDER BY divize")},
-        'pobocka': {d: d for (d,) in _dotaz(
-            "SELECT DISTINCT pobocka FROM lupa_nakup_obrat WHERE pobocka <> '' ORDER BY pobocka")},
-    }
+    # Divize/pobočky = full scan bez indexu; mění je jen import (ten cache maže).
+    # Prázdný výsledek (DB chyba, prázdná tabulka) se necachuje.
+    if not _NAKUP_VOLBY_CACHE.get('divize'):
+        _NAKUP_VOLBY_CACHE.update(
+            divize={d: d for (d,) in _dotaz(
+                "SELECT DISTINCT divize FROM lupa_nakup_obrat WHERE divize <> '' ORDER BY divize")},
+            pobocka={d: d for (d,) in _dotaz(
+                "SELECT DISTINCT pobocka FROM lupa_nakup_obrat WHERE pobocka <> '' "
+                "ORDER BY pobocka")})
+    v = dict(_NAKUP_VOLBY_CACHE)
     if kody is None:
         kde, par = '1=1', []
     elif kody:
@@ -5931,8 +5942,9 @@ def _nakup_vyjezdy(user_id, user_name, kody, mesice, volby):
         cesta = _tmp_cesta(jmeno)
         pozn = ui.notification('Sestavuji Excel…', spinner=True, timeout=None)
         try:
-            pocet = await asyncio.to_thread(_nakup_vyjezd_xlsx, stav['filtr'], kody, cesta,
-                                            stav['total'])
+            async with _EXPORT_SEM:
+                pocet = await asyncio.to_thread(_nakup_vyjezd_xlsx, stav['filtr'], kody,
+                                                cesta, stav['total'])
             _stahni_soubor(cesta, jmeno)
             await asyncio.to_thread(zapis_log, user_id, user_name, 'nakup_export_xlsx', '',
                                     stav['popis'], pocet)
