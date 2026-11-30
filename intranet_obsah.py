@@ -1755,8 +1755,17 @@ def vykresli_dochazku(user_id, user_name, vsechna_prava):
             if f"kalendar_{odd.lower()}" not in vsechna_prava:
                 return False
             return uid == user_id or odd not in moje_oddeleni or f"hlavni_vedouci_{odd.lower()}" in vsechna_prava
+        _kal_otevren = {'v': False}  # matici kreslíme až po prvním otevření dialogu
+
+        def otevri_kalendar():
+            _kal_otevren['v'] = True
+            vykresli_mesic.refresh()
+            kalendar_dlg.open()
+
         @ui.refreshable
         def vykresli_mesic():
+            if not _kal_otevren['v']:
+                return
             try:
                 y = app.storage.user['cal_year']
             except RuntimeError:
@@ -1857,9 +1866,13 @@ def vykresli_dochazku(user_id, user_name, vsechna_prava):
                         continue
                     skupiny.setdefault(odd, {})[ud['id']] = {'jmeno': ud['jmeno_cele'], 'dny': {}}
 
+            mesic_od = datetime.date(y, m, 1)
+            mesic_do = datetime.date(y, m, pocet_dni)
             for odd_nazev, list_volna in volna_podle_oddeleni.items():
                 for v in list_volna:
                     if v['stav_id'] in (3, 4): continue
+                    # absence mimo zobrazený měsíc nerozepisuj po dnech
+                    if v['to'] < mesic_od or v['from'] > mesic_do: continue
 
                     if vybrany_typ != 'Všechny' and (v.get('typ') or '').strip() != vybrany_typ:
                         continue
@@ -1878,13 +1891,11 @@ def vykresli_dochazku(user_id, user_name, vsechna_prava):
                             and (typ_zobrazeny or '').strip().lower() not in VEREJNE_TYPY:
                         typ_zobrazeny = 'Absence'
 
-                    dny_v_mesici = {}
-                    for i in range((v['to'] - v['from']).days + 1):
-                        cur_d = v['from'] + datetime.timedelta(days=i)
-                        if cur_d.year == y and cur_d.month == m:
-                            dny_v_mesici[cur_d.day] = {'stav_id': v['stav_id'], 'typ': typ_zobrazeny}
-                    if not dny_v_mesici:
-                        continue
+                    den_od = max(v['from'], mesic_od).day
+                    den_do = min(v['to'], mesic_do).day
+                    if den_od > den_do: continue  # vadný záznam (to < from)
+                    dny_v_mesici = {d: {'stav_id': v['stav_id'], 'typ': typ_zobrazeny}
+                                    for d in range(den_od, den_do + 1)}
 
                     p_key = v.get('user_iduser') or f"{v['u_jmeno']} {v['u_prijmeni']}"
                     osoba = skupiny.setdefault(odd_nazev, {}).setdefault(p_key, {
@@ -1966,7 +1977,7 @@ def vykresli_dochazku(user_id, user_name, vsechna_prava):
             )
 
             if ma_jakekoliv_pravo_kalendar:
-                ui.button('Kalendář absencí', icon='calendar_month', on_click=kalendar_dlg.open).classes('bg-blue-100 hover:bg-blue-200 text-blue-800 shadow-sm rounded-lg px-4 py-2 font-bold').props('flat')
+                ui.button('Kalendář absencí', icon='calendar_month', on_click=otevri_kalendar).classes('bg-blue-100 hover:bg-blue-200 text-blue-800 shadow-sm rounded-lg px-4 py-2 font-bold').props('flat')
 
     vsechny_zadosti = intranet_data.ziskej_zadosti(None)
     ceka_zadosti_vse = [z for z in vsechny_zadosti if z['stav_id'] == 1]

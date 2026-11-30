@@ -2321,6 +2321,14 @@ def uloz_sledovane_uzivatele(user_id, watched_ids):
         if cursor: cursor.close()
         if conn: conn.close()
 
+def uzivatele_podle_jmena(uzivatele):
+    """{jmeno_cele: udata} pro O(1) dohledání místo next() přes všechny uživatele.
+    Při shodě jmen vyhrává první záznam – stejně jako dřívější next()."""
+    idx = {}
+    for u in uzivatele.values():
+        idx.setdefault(u['jmeno_cele'], u)
+    return idx
+
 def ziskej_vsechny_uzivatele():
     now = time.time()
     if _CACHE_UZIVATELE['data'] is not None and now - _CACHE_UZIVATELE['ts'] < _CACHE_REFRESH_TTL:
