@@ -1639,43 +1639,7 @@ def vykresli_vystup_kviz(user_name, vsechna_prava):
     muze_mazat = "vse" in vsechna_prava or "vystup_vse" in vsechna_prava
 
     with ui.row().classes('w-full justify-between items-center mb-8'):
-        ui.label('Výsledky znalostního testu').classes('text-4xl font-extrabold text-gray-800')
-
-        async def export_kviz_excel():
-            ui.notify('Generuji Excel export, malý moment...', type='info', icon='hourglass_empty')
-            def _export():
-                conn = intranet_data.get_db_connection()
-                if not conn: raise ValueError('Nelze se připojit k databázi.')
-                try:
-                    cursor = conn.cursor(dictionary=True)
-                    if "vse" in vsechna_prava or "vystup_vse" in vsechna_prava:
-                        cursor.execute("SELECT COALESCE(u.name, v.host_jmeno) AS Jméno, COALESCE(u.surname, v.host_prijmeni) AS Příjmení, v.stav_testu AS Stav, v.uspesnost AS Úspěšnost, v.body AS Body, v.doba_trvani AS Trvání, v.datum AS Odevzdáno FROM vysledky_kvizu v LEFT JOIN user u ON v.user_iduser = u.iduser ORDER BY v.datum DESC")
-                    else:
-                        u_id = next((u['id'] for u in intranet_data.ziskej_vsechny_uzivatele().values() if f"{u['jmeno']} {u['prijmeni']}" == user_name), None)
-                        cursor.execute("SELECT u.name AS Jméno, u.surname AS Příjmení, v.stav_testu AS Stav, v.uspesnost AS Úspěšnost, v.body AS Body, v.doba_trvani AS Trvání, v.datum AS Odevzdáno FROM vysledky_kvizu v JOIN user u ON v.user_iduser = u.iduser WHERE v.user_iduser = %s ORDER BY v.datum DESC", (u_id,))
-                    data = cursor.fetchall()
-                    cursor.close()
-                finally:
-                    conn.close()
-
-                if not data: raise ValueError('Žádná data k exportu.')
-                df = pd.DataFrame(data)
-                if 'Odevzdáno' in df.columns: df['Odevzdáno'] = pd.to_datetime(df['Odevzdáno']).dt.tz_localize(None)
-                os.makedirs("Exporty_Kviz", exist_ok=True)
-                cesta = os.path.join("Exporty_Kviz", f"Export_Kviz_{time.strftime('%Y%m%d_%H%M%S')}.xlsx")
-                with pd.ExcelWriter(cesta, engine='openpyxl') as writer:
-                    df.to_excel(writer, sheet_name='Výsledky', index=False)
-                return cesta
-
-            try:
-                cesta = await asyncio.to_thread(_export)
-                ui.download(cesta)
-                intranet_logger.log_activity(user_name, "Kvíz", "Stažen hromadný export výsledků do Excelu")
-                ui.notify('Excel úspěšně stažen.', type='positive', position='top')
-            except ValueError as ve: ui.notify(str(ve), type='warning', position='top')
-            except Exception as e: ui.notify(f'Chyba při exportu: {e}', type='negative', position='top')
-
-        ui.button('📥 Exportovat vše do Excelu', on_click=export_kviz_excel).classes('bg-green-600 hover:bg-green-700 text-white font-bold h-[3.5rem] px-6 shadow-md')
+        ui.label('Přehled výsledků').classes('text-4xl font-extrabold text-gray-800')
 
     conn = intranet_data.get_db_connection()
     if not conn:
@@ -1749,7 +1713,13 @@ def vykresli_vystup_kviz(user_name, vsechna_prava):
                     ui.button('Smazat', on_click=potvrdit).classes('bg-red-600 text-white font-bold shadow-md')
             dlg.open()
 
-        for v in vysledky:
+        # Stránkování po 20; číslo stránky v client storage, aby přežilo refresh po smazání
+        NA_STRANU = 20
+        stran = max(1, -(-len(vysledky) // NA_STRANU))
+        strana = min(max(int(app.storage.client.get('kviz_vystup_strana', 1)), 1), stran)
+        zac = (strana - 1) * NA_STRANU
+
+        for v in vysledky[zac:zac + NA_STRANU]:
             barva = 'border-green-500 bg-green-50' if v['stav_testu'] == 'Úspěšný' else 'border-red-500 bg-red-50'
             with ui.row().classes(f'w-full justify-between items-center p-4 mb-4 border-l-8 shadow-sm rounded {barva}'):
                 with ui.column().classes('gap-1'):
@@ -1759,8 +1729,8 @@ def vykresli_vystup_kviz(user_name, vsechna_prava):
                     ui.label(f"{v['uspesnost']} ({v['body']})").classes('font-black text-2xl')
                     ui.label(f"Trvání: {v['doba_trvani']}").classes('text-sm text-gray-600')
 
-                with ui.row().classes('gap-2'):
-                    ui.button('Detail chyb', icon='search', on_click=lambda vid=v['id']: ukaz_detail(vid)).classes('bg-blue-500 hover:bg-blue-600 text-white shadow-md')
+                with ui.context_menu():   # pravý klik na výsledek
+                    ui.menu_item('Detail chyb', lambda vid=v['id']: ukaz_detail(vid))
                     async def stahni_excel(vid=v['id'], v_data=v):
                         ui.notify('Generuji Excel export...', type='info')
                         def _zpracuj_excel():
@@ -1811,5 +1781,13 @@ def vykresli_vystup_kviz(user_name, vsechna_prava):
                             ui.download(cesta_k_souboru)
                             intranet_logger.log_activity(user_name, "Kvíz", f"Stažen detailní export výsledku pro: {v_data['name']} {v_data['surname']}")
                         except Exception as e: ui.notify(f'Chyba při tvorbě Excelu: {e}', type='negative')
-                    ui.button('Excel', icon='download', on_click=stahni_excel).classes('bg-green-600 hover:bg-green-700 text-white shadow-md')
-                    if muze_mazat: ui.button('Smazat', icon='delete', color='red', on_click=lambda vid=v['id']: smazat_test(vid)).classes('shadow-md')
+                    ui.menu_item('Stáhnout Excel', stahni_excel)
+                    if muze_mazat: ui.menu_item('Smazat', lambda vid=v['id']: smazat_test(vid)).classes('text-red-600')
+
+        if stran > 1:
+            def zmen_stranu(e):
+                app.storage.client['kviz_vystup_strana'] = int(e.value)
+                vykresli_vystup_kviz.refresh()
+            with ui.row().classes('w-full items-center justify-center gap-2 mt-2'):
+                ui.label(f"{zac + 1}–{min(zac + NA_STRANU, len(vysledky))} z {len(vysledky)}").classes('text-xs text-gray-400 mr-2')
+                ui.pagination(1, stran, direction_links=True, value=strana, on_change=zmen_stranu).props('max-pages=7 boundary-numbers')
