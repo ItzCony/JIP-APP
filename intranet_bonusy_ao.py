@@ -13,14 +13,17 @@ import io
 import math
 import os
 import re
+import tempfile
 import unicodedata
 import zipfile
 from collections import Counter
 from xml.sax.saxutils import escape
 
+import mysql.connector
 from nicegui import app, ui
 
 import intranet_data
+import intranet_jobs
 import intranet_kontakty_asm
 import intranet_kpi
 import intranet_logger
@@ -852,50 +855,15 @@ def _radky_slk(cesta: str, pokrok=None):
         yield y, radek
 
 
-def _radky_xlsx(cesta: str, pokrok=None):
-    """Řádky XLSX. calamine (Rust) je ~12× rychlejší než openpyxl a zná počet
-    řádků dopředu, takže jde ukazovat postup. Celý list si ale drží v paměti
-    (~1,7 kB/řádek), takže velké soubory čte po řádcích dál openpyxl.
-    ponytail: strop je paměť; nad 40 MB pomalejší, zato konstantní openpyxl."""
-    try:
-        from python_calamine import CalamineWorkbook
-    except ImportError:
-        CalamineWorkbook = None
-    if CalamineWorkbook is None or os.path.getsize(cesta) > 40 * 1024 * 1024:
-        yield from _radky_xlsx_openpyxl(cesta, pokrok)
-        return
-    ws = CalamineWorkbook.from_path(cesta).get_sheet_by_index(0)
-    celkem = ws.height or 0
-    for y, radek in enumerate(ws.iter_rows(), 1):
-        if pokrok and celkem and y % 5000 == 0:
-            pokrok(min(y / celkem, 1.0))
-        # celá čísla vrací calamine jako float (IČO 12345678.0) – zpět na int,
-        # jinak by se z něj přes str() stalo „12345678.0“
-        yield y, {i: int(v) if type(v) is float and v.is_integer() else v
-                  for i, v in enumerate(radek, 1) if v is not None and v != ''}
-
-
-def _radky_xlsx_openpyxl(cesta: str, pokrok=None):
-    import openpyxl
-    wb = openpyxl.load_workbook(cesta, read_only=True, data_only=True)
-    try:
-        ws = wb[wb.sheetnames[0]]
-        celkem = ws.max_row or 0
-        for y, radek in enumerate(ws.iter_rows(values_only=True), 1):
-            if pokrok and celkem and y % 500 == 0:
-                pokrok(min(y / celkem, 1.0))
-            yield y, {i: v for i, v in enumerate(radek, 1) if v is not None}
-    finally:
-        wb.close()
-
-
 def zdrojove_radky(cesta: str, pokrok=None):
-    """Datové řádky zdroje – prvních 5 řádků (4 hlavičkové + názvy sloupců) pryč.
+    """Datové řádky zdroje (jen SLK) – prvních 5 řádků (4 hlavičkové + názvy
+    sloupců) pryč.
 
     pokrok: volitelný callback(0.0–1.0) s podílem načteného zdroje.
     """
-    fn = _radky_slk if cesta.lower().endswith('.slk') else _radky_xlsx
-    for y, radek in fn(cesta, pokrok):
+    if not cesta.lower().endswith('.slk'):
+        raise ValueError(f'Ke zpracování jen .SLK soubory: {os.path.basename(cesta)}')
+    for y, radek in _radky_slk(cesta, pokrok):
         if y >= PRVNI_DATOVY_RADEK:
             yield radek
     if pokrok:
@@ -935,22 +903,14 @@ def _obdobi_z_nazvu(nazev: str) -> str:
 
 # ─── Kontaktní údaje VO (číselník pro Jméno / K. jméno) ──────────────────────
 
-def parsuj_kontakty(raw: bytes, nazev: str) -> list[tuple]:
-    if nazev.lower().endswith('.xlsb'):
-        import pyxlsb
-        radky = []
-        with pyxlsb.open_workbook(io.BytesIO(raw)) as wb:
-            with wb.get_sheet(1) as ws:
-                for r in ws.rows():
-                    radky.append([c.v for c in r])
-    else:
-        import openpyxl
-        wb = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
-        try:
-            ws = wb[wb.sheetnames[0]]
-            radky = [list(r) for r in ws.iter_rows(values_only=True)]
-        finally:
-            wb.close()
+def parsuj_kontakty(raw: bytes) -> list[tuple]:
+    import openpyxl
+    wb = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
+    try:
+        ws = wb[wb.sheetnames[0]]
+        radky = [list(r) for r in ws.iter_rows(values_only=True)]
+    finally:
+        wb.close()
 
     def klic(v):
         return _norm(v).replace(' ', '').replace('.', '')
@@ -1000,8 +960,21 @@ class ChybiKontakty(RuntimeError):
     """Zpracování bez kontaktů by nechalo Jméno a K. jméno prázdné."""
 
 
+def _prime_spojeni():
+    """Samostatné DB spojení mimo pool – pro zpracuj_soubor, který běží ve
+    worker-procesu intranet_jobs.cpu(). Pool hlavního procesu tam není a
+    get_db_connection() by ve workeru založil nový = JIPKA_DB_POOL spojení navíc."""
+    cfg = intranet_data.nacti_mysql()
+    if not cfg.get('enabled'):
+        return None
+    return mysql.connector.connect(
+        host=cfg['host'], port=cfg['port'], user=cfg['user'],
+        password=cfg['pass'], database=cfg['db'],
+        charset='utf8mb4', collation='utf8mb4_unicode_ci')
+
+
 def nacti_kontakty() -> dict:
-    conn = intranet_data.get_db_connection()
+    conn = _prime_spojeni()     # volá ho zpracuj_soubor ve worker-procesu
     if not conn:    # ne {} – výpadek DB by se hlásil jako chybějící kontakty
         raise RuntimeError('Databáze není dostupná.')
     try:
@@ -1213,7 +1186,7 @@ def zpracuj_soubor(pobocka: str, nazev: str, pokrok=None) -> tuple[int, str, str
     kontakty = nacti_kontakty()
     if not kontakty:
         raise ChybiKontakty('Chybí kontaktní údaje VO – nejdřív je nahrajte.')
-    conn = intranet_data.get_db_connection()
+    conn = _prime_spojeni()
     if not conn:
         raise RuntimeError('Databáze není dostupná.')
     cil = os.path.join(_slozka(pobocka, 'Zpracovano'),
@@ -1253,10 +1226,35 @@ def zpracuj_soubor(pobocka: str, nazev: str, pokrok=None) -> tuple[int, str, str
         raise
     finally:
         conn.close()
-    if zdroj.lower().endswith('.slk'):   # zdrojový SLK po zpracování pryč
-        os.remove(zdroj)
+    os.remove(zdroj)                     # zdrojový SLK po zpracování pryč
     hlavni = max(pocty_obdobi, key=pocty_obdobi.get) if pocty_obdobi else zaloha_obdobi
     return pocet, cil, hlavni
+
+
+def _zapis_pokrok(cesta: str, podil: float) -> None:
+    try:
+        with open(cesta, 'w') as f:
+            f.write(f'{podil:.4f}')
+    except OSError:
+        pass
+
+
+def zpracuj_soubor_job(pobocka: str, nazev: str, pokrok_cesta: str) -> tuple[int, str, str]:
+    """Vstup pro intranet_jobs.cpu() – zpracuj_soubor v ODDĚLENÉM PROCESU.
+
+    Ve vlákně (asyncio.to_thread) čistě pythonový parser držel GIL, event loop
+    vyhladověl, socket.io nestihl heartbeat (ping_timeout = 0,4 × reconnect_timeout)
+    a klienti spadli na „Connection lost“. Průběh jde přes soubor pokrok_cesta
+    (callback ani closure do procesu předat nejde), UI ho čte timerem.
+    Výjimky → RuntimeError: výjimky konektoru se mezi procesy špatně picklují
+    a TypeError/AttributeError by intranet_jobs.cpu() spustil znovu ve vlákně."""
+    try:
+        return zpracuj_soubor(pobocka, nazev,
+                              lambda f: _zapis_pokrok(pokrok_cesta, f))
+    except ChybiKontakty:
+        raise
+    except Exception as exc:
+        raise RuntimeError(str(exc) or type(exc).__name__) from None
 
 
 def nacti_obdobi(pobocka: str) -> list[str]:
@@ -1911,11 +1909,12 @@ def _bonusy_sekce(pobocka: str, user_name: str) -> None:
                             .classes('text-xs text-gray-500')
 
 
-def _soubory(cesta: str) -> list[tuple]:
+def _soubory(cesta: str, pripona: str) -> list[tuple]:
     out = []
     for nazev in sorted(os.listdir(cesta)):
         plna = os.path.join(cesta, nazev)
-        if os.path.isfile(plna) and not nazev.startswith('~$'):
+        if (os.path.isfile(plna) and not nazev.startswith('~$')
+                and nazev.lower().endswith(pripona)):
             out.append((nazev, os.path.getsize(plna)))
     return out
 
@@ -1963,19 +1962,25 @@ def _data_sekce(pobocka: str, user_name: str) -> None:
     radky, celkem = nacti_data_nahled(pobocka, obdobi_sel) if obdobi_sel else ([], 0)
 
     async def _zpracuj(nazev: str):
-        stav_pokrok = {'f': 0.0}
+        fd, pokrok_cesta = tempfile.mkstemp(prefix='jipka_bonusy_', suffix='.pokrok')
+        os.close(fd)
         dlg, kruh, popisek = prekryv_kolecko(f'Zpracovávám {nazev}…')
         dlg.open()
 
         def _tik():
-            proc = stav_pokrok['f'] * 100
+            try:
+                with open(pokrok_cesta) as f:
+                    proc = float(f.read()) * 100
+            except (OSError, ValueError):   # ještě/už nic, nebo worker právě zapisuje
+                return
             kruh.set_value(proc)
             popisek.set_text(f'{proc:.0f} %')
 
         casovac = ui.timer(0.2, _tik)
         try:
-            pocet, cil, _obdobi_sou = await asyncio.to_thread(
-                zpracuj_soubor, pobocka, nazev, lambda f: stav_pokrok.update(f=f))
+            # Proces, ne vlákno – viz zpracuj_soubor_job.
+            pocet, cil, _obdobi_sou = await intranet_jobs.cpu(
+                zpracuj_soubor_job, pobocka, nazev, pokrok_cesta)
         except ChybiKontakty as exc:
             ui.notify(str(exc), type='warning', timeout=8000)
             dlg_kontakty.open()
@@ -1986,6 +1991,10 @@ def _data_sekce(pobocka: str, user_name: str) -> None:
         finally:
             casovac.cancel()
             dlg.close()
+            try:
+                os.remove(pokrok_cesta)
+            except OSError:
+                pass
         ui.notify(f'{nazev}: {pocet} řádků → {os.path.basename(cil)}', type='positive')
         intranet_logger.log_activity(
             user_name, 'Bonusy AO',
@@ -2049,11 +2058,14 @@ def _data_sekce(pobocka: str, user_name: str) -> None:
         if inspect.isawaitable(raw):
             raw = await raw
         # NiceGUI 3.x má jméno na e.file.name, starší verze na e.name.
-        # Bez názvu se .xlsb načte jako .xlsx a rozpadne se na zipu.
         nazev = (getattr(getattr(e, 'file', None), 'name', None)
                  or getattr(e, 'name', None) or '')
+        if not nazev.lower().endswith('.xlsx'):   # accept= je jen nápověda
+            ui.notify('Kontaktní údaje VO nahrajte jako .xlsx.', type='warning')
+            return
         try:
-            dvojice = await asyncio.to_thread(parsuj_kontakty, raw, nazev)
+            # openpyxl je čistý Python → proces, jinak to samé co SLK
+            dvojice = await intranet_jobs.cpu(parsuj_kontakty, raw)
             pocet = await asyncio.to_thread(uloz_kontakty, dvojice)
         except Exception as exc:
             ui.notify(f'Chyba: {exc}', type='negative', timeout=10000)
@@ -2065,11 +2077,11 @@ def _data_sekce(pobocka: str, user_name: str) -> None:
     with ui.dialog() as dlg_kontakty, ui.card().classes('w-[560px]'):
         ui.label('Kontaktní údaje VO').classes('text-lg font-bold')
         ui.label('Nahraj nejnovější soubor „Kontaktní údaje – Změna OZ k DD.MM.YYYY“ '
-                 '(.xlsb / .xlsx). Podle IČO se z něj doplňuje Jméno a K. jméno.') \
+                 '(.xlsx). Podle IČO se z něj doplňuje Jméno a K. jméno.') \
             .classes('text-xs text-gray-500')
         ui.label(f'V databázi: {pocet_kontaktu()} záznamů').classes('text-sm')
         ui.upload(on_upload=_on_kontakty, auto_upload=True, max_file_size=50_000_000,
-                  label='Vybrat soubor').props('accept=.xlsb,.xlsx').classes('w-full')
+                  label='Vybrat soubor').props('accept=.xlsx').classes('w-full')
         with ui.row().classes('w-full justify-end'):
             ui.button('Zavřít', on_click=dlg_kontakty.close).props('flat no-caps')
 
@@ -2085,7 +2097,7 @@ def _data_sekce(pobocka: str, user_name: str) -> None:
             # 1) ke zpracování – složka Edit
             with ui.row().classes('w-full items-center gap-3 no-wrap'):
                 _popis_radku('Ke zpracování', 'upload_file')
-                soubory = _soubory(edit)
+                soubory = _soubory(edit, '.slk')
                 if soubory:
                     vyber = ui.select(
                         {n: _kratky_nazev(n) for n, _ in soubory},
@@ -2104,7 +2116,8 @@ def _data_sekce(pobocka: str, user_name: str) -> None:
             # 2) hotové – složka Zpracovano; stažení přes pravé tlačítko myši
             with ui.row().classes('w-full items-center gap-3 no-wrap'):
                 _popis_radku('Zpracováno', 'task_alt')
-                hotove = [s for s in _soubory(hotovo) if not _je_bonus_soubor(s[0])]
+                hotove = [s for s in _soubory(hotovo, '.xlsx')
+                          if not _je_bonus_soubor(s[0])]
                 if not hotove:
                     ui.label('Zatím nic zpracovaného.').classes('text-sm text-gray-400')
                 else:
@@ -2241,7 +2254,6 @@ def vykresli_analyticke(user_id: int, user_name: str, vsechna_prava: list):
 
 
 if __name__ == '__main__':      # rychlá kontrola zapisovače XLSX
-    import tempfile
     assert _xlsx_sloupce(28)[-3:] == ['Z', 'AA', 'AB']
     with tempfile.TemporaryDirectory() as slozka:
         cesta = os.path.join(slozka, 'test.xlsx')
