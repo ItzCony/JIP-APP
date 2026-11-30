@@ -261,6 +261,7 @@ def build_ikos_csv(vsechna_volna, vsichni_uzivatele_komplet, val_role, val_jmeno
         raise ValueError('Neplatný formát data!')
 
     radky = []
+    podle_jmena = intranet_data.uzivatele_podle_jmena(vsichni_uzivatele_komplet)
     for v in vsechna_volna:
         if v['stav_id'] != 2: continue
         if not (v['to'] >= d_od and v['from'] <= d_do): continue
@@ -272,7 +273,7 @@ def build_ikos_csv(vsechna_volna, vsichni_uzivatele_komplet, val_role, val_jmeno
         if val_role != 'vse' and val_role not in odd_list: continue
         if val_jmeno != 'vse' and cele_jmeno != val_jmeno: continue
 
-        udata = next((u for u in vsichni_uzivatele_komplet.values() if u['jmeno_cele'] == cele_jmeno), {})
+        udata = podle_jmena.get(cele_jmeno, {})
         os_cislo = str(udata.get('id', '')).zfill(6)
         if val_sloucit:
             priznak = udata.get('priznak_nazev', '') or ''
@@ -329,6 +330,13 @@ def vykresli_exportni_tlacitka(user_name, vsechna_prava, vsichni_uzivatele_kompl
     muj_ucet = next((u for u in vsichni_uzivatele_komplet.values() if u['jmeno_cele'] == user_name), {})
     user_id = muj_ucet.get('id')
     moji_sledovani = muj_ucet.get('sledovani_uzivatele', [])
+
+    # Náhledy v dialozích se kreslí až při otevření, ne při každém načtení stránky.
+    _otevreno = {'b': False, 'u': False}
+    def _otevri_lazy(klic, refresh, dlg):
+        _otevreno[klic] = True
+        refresh()
+        dlg.open()
 
     if ukazat_tlacitko_export:
         povoleny_report_oddeleni_b = set()
@@ -480,12 +488,13 @@ def vykresli_exportni_tlacitka(user_name, vsechna_prava, vsichni_uzivatele_kompl
                         def _zpracuj_excel():
                             vsechna_volna = intranet_data.ziskej_vsechna_volna_kalendar(jen_budouci=False, vcetne_neaktivnich=True)
                             dostupna = []
+                            podle_jmena = intranet_data.uzivatele_podle_jmena(vsichni_uzivatele_komplet)
                             for v in vsechna_volna:
                                 if v['stav_id'] not in (2, 4): continue
                                 odd_list = [o.strip() for o in (v.get('oddeleni') or 'Bez oddělení').split(',')]
 
                                 z_jmeno_cele = f"{v['u_jmeno']} {v['u_prijmeni']}"
-                                z_data = next((u for u in vsichni_uzivatele_komplet.values() if u['jmeno_cele'] == z_jmeno_cele), {})
+                                z_data = podle_jmena.get(z_jmeno_cele, {})
                                 z_id = z_data.get('id')
 
                                 ma_pristup_k_zaznamu = False
@@ -593,15 +602,17 @@ def vykresli_exportni_tlacitka(user_name, vsechna_prava, vsichni_uzivatele_kompl
 
                 @ui.refreshable
                 def obnovit_report_data_b():
+                    if not _otevreno['b']: return
                     vsechna_volna = intranet_data.ziskej_vsechna_volna_kalendar(jen_budouci=False, vcetne_neaktivnich=True)
 
                     dostupna = []
+                    podle_jmena = intranet_data.uzivatele_podle_jmena(vsichni_uzivatele_komplet)
                     for v in vsechna_volna:
                         if v['stav_id'] not in (2, 4): continue
                         odd_list = [o.strip() for o in (v.get('oddeleni') or 'Bez oddělení').split(',')]
 
                         z_jmeno_cele = f"{v['u_jmeno']} {v['u_prijmeni']}"
-                        z_data = next((u for u in vsichni_uzivatele_komplet.values() if u['jmeno_cele'] == z_jmeno_cele), {})
+                        z_data = podle_jmena.get(z_jmeno_cele, {})
                         z_id = z_data.get('id')
 
                         ma_pristup_k_zaznamu = False
@@ -857,6 +868,7 @@ def vykresli_exportni_tlacitka(user_name, vsechna_prava, vsichni_uzivatele_kompl
                             for v in vsechna_volna:
                                 if v['stav_id'] not in (2, 4): continue
                                 dostupna.append(v)
+                            podle_jmena = intranet_data.uzivatele_podle_jmena(vsichni_uzivatele_komplet)
 
                             vyfiltrovana = []
                             try:
@@ -883,7 +895,7 @@ def vykresli_exportni_tlacitka(user_name, vsechna_prava, vsichni_uzivatele_kompl
 
                                 typ_volna_export = "dov." if typ_original == 'Dovolená' else typ_original
 
-                                udata_export = next((u for u in vsichni_uzivatele_komplet.values() if u['jmeno_cele'] == cele_jmeno), {})
+                                udata_export = podle_jmena.get(cele_jmeno, {})
                                 osobni_cislo = udata_export.get('id', "")
 
                                 # Správné zpracování společnosti (list -> text)
@@ -956,12 +968,14 @@ def vykresli_exportni_tlacitka(user_name, vsechna_prava, vsichni_uzivatele_kompl
 
                 @ui.refreshable
                 def obnovit_report_data_u():
+                    if not _otevreno['u']: return
                     vsechna_volna = intranet_data.ziskej_vsechna_volna_kalendar(jen_budouci=False, vcetne_neaktivnich=True)
 
                     dostupna = []
                     for v in vsechna_volna:
                         if v['stav_id'] not in (2, 4): continue
                         dostupna.append(v)
+                    podle_jmena = intranet_data.uzivatele_podle_jmena(vsichni_uzivatele_komplet)
 
                     if not dostupna:
                         _ui_prazdny_stav('Pro vaše oprávnění nejsou k dispozici žádná data.', 'lock')
@@ -993,7 +1007,7 @@ def vykresli_exportni_tlacitka(user_name, vsechna_prava, vsichni_uzivatele_kompl
 
                         typ_volna_export = "dov." if typ_original == 'Dovolená' else typ_original
 
-                        udata_export = next((u for u in vsichni_uzivatele_komplet.values() if u['jmeno_cele'] == cele_jmeno), {})
+                        udata_export = podle_jmena.get(cele_jmeno, {})
                         osobni_cislo = udata_export.get('id', "")
 
                         spolecnosti_list = [s['nazev'] for s in udata_export.get('spolecnosti', [])]
@@ -1777,13 +1791,13 @@ def vykresli_exportni_tlacitka(user_name, vsechna_prava, vsichni_uzivatele_kompl
     # TLAČÍTKA EXPORTŮ
     # =====================================================================
     if ma_pristup_ucetnictvi:
-        ui.button('Účetní oddělení', icon='calculate', on_click=tisk_dlg_ucetni.open).props('unelevated').classes('bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 rounded-lg px-4 h-10 font-bold shadow-sm')
+        ui.button('Účetní oddělení', icon='calculate', on_click=lambda: _otevri_lazy('u', obnovit_report_data_u.refresh, tisk_dlg_ucetni)).props('unelevated').classes('bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 rounded-lg px-4 h-10 font-bold shadow-sm')
 
     if ma_import_dovolene:
         ui.button('Import dovolené', icon='upload_file', on_click=import_dov_dlg.open).props('unelevated').classes('bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 rounded-lg px-4 h-10 font-bold shadow-sm')
 
     if ukazat_tlacitko_export:
-        ui.button('Export dat', icon='download', on_click=tisk_dlg_bezny.open).props('unelevated').classes('bg-purple-50 hover:bg-purple-100 text-purple-700 border border-purple-200 rounded-lg px-4 h-10 font-bold shadow-sm')
+        ui.button('Export dat', icon='download', on_click=lambda: _otevri_lazy('b', obnovit_report_data_b.refresh, tisk_dlg_bezny)).props('unelevated').classes('bg-purple-50 hover:bg-purple-100 text-purple-700 border border-purple-200 rounded-lg px-4 h-10 font-bold shadow-sm')
 
     if _por_oddeleni:
         ui.button('Porovnání', icon='compare', on_click=tisk_dlg_porovnani.open).props('unelevated').classes('bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-lg px-4 h-10 font-bold shadow-sm')
