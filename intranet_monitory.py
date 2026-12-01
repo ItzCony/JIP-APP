@@ -28,6 +28,7 @@ from nicegui import ui, app
 import intranet_data
 import intranet_logger
 import intranet_sankce
+import intranet_sankce_rozesilka
 from intranet_ui_utils import prekryv_kolecko, refreshable_na_klienta
 import datetime
 import hashlib
@@ -38,6 +39,7 @@ import re
 import json
 import unicodedata
 import asyncio
+import calendar
 from collections import OrderedDict
 
 # Sdílené helpery ze Sankcí — tenhle modul je jejich mladší sourozenec a nemá
@@ -50,6 +52,7 @@ _parse_obdobi_z_nazvu = intranet_sankce._parse_obdobi_z_nazvu
 _obdobi_label = intranet_sankce._obdobi_label
 _export_xlsx = intranet_sankce._export_xlsx
 _zobraz_historii = intranet_sankce._zobraz_historii
+_nacti_upload = intranet_sankce_rozesilka._nacti_upload
 zapis_audit = intranet_sankce.zapis_audit
 
 _META_TABULKA = 'monitor_meta'
@@ -504,6 +507,20 @@ def inicializace_monitor_db():
                                     ON UPDATE CURRENT_TIMESTAMP
             ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
         """)
+        # Archiv „bez OP" (viz ARCHIVY). Index (sada, datum) nese i id, takže
+        # export s ORDER BY datum, id jde bez třídění.
+        cur.execute(f"""
+            CREATE TABLE IF NOT EXISTS {_ARCHIV_TABULKA} (
+                id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                sada VARCHAR(10) NOT NULL,
+                datum DATE NOT NULL,
+                misto VARCHAR(20) NOT NULL DEFAULT '',
+                data JSON NOT NULL,
+                imported_by VARCHAR(255),
+                imported_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                INDEX idx_sada_datum (sada, datum)
+            ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
+        """)
         conn.commit()
         cur.execute(f'SELECT COUNT(*) FROM {_SORT_TABULKA}')
         prazdny = cur.fetchone()[0] == 0
@@ -910,6 +927,255 @@ def _smaz_data(tabulka: str, obdobi=None) -> tuple:
         return pocet, None
     except Exception as e:
         return 0, f'Chyba mazání: {e}'
+    finally:
+        conn.close()
+
+
+# ============================================================
+# ==        ARCHIV BEZ OP (Kupi, Makro, Makro promo)        ==
+# ============================================================
+# Surová data z webu se jen kumulují pod sebe a exportují za období, v aplikaci
+# se nezobrazují. Sloupce souboru se berou podle POŘADÍ — názvy se mezi exporty
+# liší („nak"/„nák", u Makra chybí název „EAN (vnitřní):"). Datum importu (u Makra
+# i pobočka z názvu souboru) se v exportu přidá na konec, jako v ručním archivu.
+_ARCHIV_TABULKA = 'monitor_bez_op'
+_EXCEL_MAX_RADKU = 1_048_575          # list Excelu minus hlavička
+_POBOCKY = ('Ostrava', 'Praha')
+ARCHIVY = OrderedDict([
+    ('kupi', {'monitor': 'kupi', 'nazev': 'Kupi', 'list': 'Monitor-Kupi',
+              'sloupce': ['Kód', 'Název', 'Název karty 2', 'Kód 2', 'NCK3', 'Dodavatel',
+                          'Dodavatel-popis', 'nák', 'Bežná cena', 'akce s DPH', 'koef',
+                          'poznámka', 'Prodejna'],
+              'navic': ['datum'],
+              # Archiv drží jen zboží v akci (vyplněná Prodejna) — ~1 000 z 30 000 řádků.
+              'povinny': 12,
+              # Hlavička exportu: (výška řádku, [(šířka sloupce, styl z _styly_hlavicky)])
+              'hlavicka': (24.75, [(10.71, 'kupi_ram'), (30.71, 'kupi_ram'), (20.71, 'kupi_ram'),
+                                   (10.71, 'kupi_ram'), (8.71, 'kupi_ram_vpravo'),
+                                   (10.71, 'kupi_ram'), (30.71, 'kupi_ram'), (3.86, 'kupi_modra'),
+                                   (11.71, 'kupi_fialova'), (13.86, 'kupi_fialova'),
+                                   (14.14, 'kupi_fialova12'), (39, 'kupi_fialova12'),
+                                   (28.43, 'kupi_fialova'), (10.14, 'kupi_fialova')])}),
+    # Ve vzorovém archivu je mezi „bez" a „DPH" pevná mezera ( ) — exporty ji drží taky.
+    ('makro', {'monitor': 'makro', 'nazev': 'Makro', 'list': 'Worksheet',
+               'sloupce': ['kód', 'Množství', 'MJ', 'Název položky', 'Cena za kus bez DPH',
+                           'Cena za kus s DPH', 'Cena za jednotku bez DPH',
+                           'Cena za jednotku s DPH', 'Cena za balení bez DPH',
+                           'Cena za balení s DPH', 'EAN (vnitřní):', 'EAN:',
+                           'Oblíbený sortiment', 'Akční zboží', 'Platnost akce do'],
+               'navic': ['staženo z webu', 'makro'], 'pobocka': True,
+               'hlavicka': (50.25, [(8.29, 'makro_zluta10'), (3, 'makro_zluta8'),
+                                    (3.57, 'makro_zluta8'), (77.14, 'makro_zluta10'),
+                                    (14.29, 'makro_zluta_stred')]
+                            + [(2.57, 'makro_stred')] * 5 + [(2.57, 'makro')] * 4
+                            + [(15.57, 'makro_stred'), (15.14, 'makro_stred'), (16.14, 'makro')])}),
+    ('promo', {'monitor': 'makro', 'nazev': 'Promo', 'list': 'promo',
+               'sloupce': ['Kód zboží', 'URL', 'Název položky', 'EAN', 'bal', 'Cena za kus',
+                           'Cena za balení', 'Cena za jednotku', 'Množ. sleva',
+                           'Množ. sleva/kus'],
+               'navic': ['staženo z webu', 'makro'], 'pobocka': True,
+               'hlavicka': (None, [(13.14, 'promo_ram'), (2.43, 'promo_ram'), (66.71, 'promo_ram'),
+                                   (1, 'promo')] + [(1, 'promo_ram')] * 5
+                            + [(15.57, 'promo_ram'), (14.71, 'makro_stred'), (12, 'makro')])}),
+])
+
+
+def _styly_hlavicky() -> dict:
+    """Styly buněk hlavičky exportu bez OP okopírované ze vzorových archivů
+    („Kupi 2024-2026.xlsx", „Archiv Makro akce i běžné ceny 2026.xlsx")."""
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    t = Side(style='thin')
+    ram = Border(left=t, right=t, top=t, bottom=t)
+    zluta = PatternFill('solid', fgColor='FFFFFF00')
+
+    def al(vodorovne=None, zalom=None):
+        return Alignment(horizontal=vodorovne, vertical='top', wrap_text=zalom)
+
+    def arial(velikost, barva):
+        return Font(name='Arial CE', size=velikost, bold=True, color=barva)
+
+    def calibri(velikost=11, tucne=False):
+        return Font(name='Calibri', size=velikost, bold=tucne, color=None if tucne else 'FF000000')
+
+    return {
+        'kupi_ram': dict(font=arial(10, '0000FF'), alignment=al('left'), border=ram),
+        'kupi_ram_vpravo': dict(font=arial(10, '0000FF'), alignment=al('right'), border=ram),
+        'kupi_modra': dict(font=arial(10, '0000FF'), alignment=al('left')),
+        'kupi_fialova': dict(font=arial(10, '7030A0'), alignment=al()),
+        'kupi_fialova12': dict(font=arial(12, '7030A0'), alignment=al()),
+        'makro_zluta10': dict(font=calibri(10), alignment=al(zalom=True), fill=zluta),
+        'makro_zluta8': dict(font=calibri(8), alignment=al(zalom=True), fill=zluta),
+        'makro_zluta_stred': dict(font=calibri(), alignment=al('center', True), fill=zluta),
+        'makro_stred': dict(font=calibri(), alignment=al('center', True)),
+        'makro': dict(font=calibri(), alignment=al(zalom=True)),
+        'promo_ram': dict(font=calibri(tucne=True), alignment=al('center'), border=ram),
+        'promo': dict(font=calibri(tucne=True), alignment=al('center')),
+    }
+
+
+def _archiv_radky(raw: bytes, sady: list) -> tuple:
+    """(sada, seznam řádků jako JSON, chyba|None) z prvního listu sešitu. Sadu
+    pozná podle počtu sloupců hlavičky (Makro 15 × Promo 10)."""
+    import openpyxl
+    try:
+        wb = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
+    except Exception as e:
+        return None, [], f'Soubor nelze otevřít: {e}'
+    try:
+        rows = wb.worksheets[0].iter_rows(values_only=True)
+        hlavicka = list(next(rows, None) or [])
+        while hlavicka and hlavicka[-1] is None:
+            hlavicka.pop()
+        sada = next((s for s in sady if len(ARCHIVY[s]['sloupce']) == len(hlavicka)), None)
+        if sada is None or not _norm(hlavicka[0]).startswith('kod'):
+            cekam = ' nebo '.join(f'{len(ARCHIVY[s]["sloupce"])} ({ARCHIVY[s]["nazev"]})'
+                                  for s in sady)
+            return None, [], (f'Soubor nemá známou strukturu: čekám sloupce začínající '
+                              f'„Kód…" v počtu {cekam}, v souboru je {len(hlavicka)}.')
+        spec = ARCHIVY[sada]
+        n = len(spec['sloupce'])
+        povinny = spec.get('povinny')
+        vysledek = []
+        for r in rows:
+            r = list(r[:n]) + [None] * (n - len(r))
+            if all(v in (None, '') for v in r) or (povinny is not None and r[povinny] in (None, '')):
+                continue
+            vysledek.append(json.dumps(r, ensure_ascii=False, default=str))
+        return sada, vysledek, None
+    finally:
+        wb.close()
+
+
+def _archiv_import_sync(raw: bytes, sady: list, datum_iso: str, nazev_souboru: str,
+                        user_name: str) -> tuple:
+    """Přidá řádky souboru do archivu té sady (z `sady`), jejíž strukturu má.
+    Stejná sada + datum (+ pobočka) se nahradí, ať dvojí nahrání téhož souboru
+    nezdvojí data. Vrací (sada, přidáno, nahrazeno, pobočka, chyba|None)."""
+    try:
+        datum = datetime.date.fromisoformat(datum_iso or '')
+    except ValueError:
+        return None, 0, 0, '', 'Zadejte platné datum.'
+    sada, radky, chyba = _archiv_radky(raw, sady)
+    if chyba:
+        return sada, 0, 0, '', chyba
+    pobocka = ''
+    if ARCHIVY[sada].get('pobocka'):
+        pobocka = next((p for p in _POBOCKY if _norm(p) in _norm(nazev_souboru)), '')
+        if not pobocka:
+            return sada, 0, 0, '', (f'Z názvu souboru „{nazev_souboru}" nejde poznat Makro '
+                                    f'({" / ".join(_POBOCKY)}).')
+    if not radky:
+        return sada, 0, 0, pobocka, 'Soubor neobsahuje žádné řádky k uložení.'
+
+    conn = intranet_data.get_db_connection()
+    if not conn:
+        return sada, 0, 0, pobocka, 'Chyba připojení k databázi.'
+    try:
+        cur = conn.cursor()
+        cur.execute(f'DELETE FROM {_ARCHIV_TABULKA} WHERE sada=%s AND datum=%s AND misto=%s',
+                    (sada, datum, pobocka))
+        nahrazeno = cur.rowcount
+        sql = (f'INSERT INTO {_ARCHIV_TABULKA} (sada, datum, misto, data, imported_by) '
+               'VALUES (%s,%s,%s,%s,%s)')
+        for i in range(0, len(radky), 5000):   # po dávkách kvůli max_allowed_packet
+            cur.executemany(sql, [(sada, datum, pobocka, d, user_name)
+                                  for d in radky[i:i + 5000]])
+        conn.commit()
+        cur.close()
+        return sada, len(radky), nahrazeno, pobocka, None
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return sada, 0, 0, pobocka, f'Chyba zápisu do databáze: {e}'
+    finally:
+        conn.close()
+
+
+def _archiv_sort_idx(sada: str):
+    """Pozice sloupce nákupního sortimentu v řádku archivu, nebo None (Makro, Promo)."""
+    return next((i for i, s in enumerate(ARCHIVY[sada]['sloupce'])
+                 if _norm(s) in _SORT_KLICE), None)
+
+
+def _archiv_export_sync(sada: str, od_iso: str, do_iso: str, povolene=None) -> tuple:
+    """(bajty .xlsx, počet řádků, chyba|None). Řádky jdou z DB proudem rovnou do
+    write-only sešitu — rok Makra má ~700 tisíc řádků a v paměti by se nevešel.
+    `povolene` = kódy sortimentů nákupčího; None = správce, bez filtru."""
+    from openpyxl import Workbook
+    from openpyxl.cell import WriteOnlyCell
+    from openpyxl.utils import get_column_letter
+    spec = ARCHIVY[sada]
+    i_sort = _archiv_sort_idx(sada)
+    if povolene is not None and (i_sort is None or not povolene):
+        return None, 0, 'Nemáte přiřazený nákupní sortiment pro tento export.'
+    podminka = f'FROM {_ARCHIV_TABULKA} WHERE sada=%s AND datum BETWEEN %s AND %s'
+    params = (sada, od_iso, do_iso)
+    conn = intranet_data.get_db_connection()
+    if not conn:
+        return None, 0, 'Chyba připojení k databázi.'
+    try:
+        cur = conn.cursor()
+        cur.execute(f'SELECT COUNT(*) {podminka}', params)
+        pocet = cur.fetchone()[0]
+        cur.close()
+        if not pocet:
+            return None, 0, 'Za zvolené období nejsou žádná data.'
+        if pocet > _EXCEL_MAX_RADKU:
+            return None, pocet, (f'{pocet} řádků se do jednoho listu Excelu nevejde '
+                                 f'— zužte období.')
+        wb = Workbook(write_only=True)
+        ws = wb.create_sheet(spec['list'])
+        vyska, sloupce = spec['hlavicka']
+        styly = _styly_hlavicky()
+        ws.freeze_panes = 'A2'
+        if vyska:
+            ws.row_dimensions[1].height = vyska
+        hlavicka = []
+        for i, (text, (sirka, styl)) in enumerate(zip(spec['sloupce'] + spec['navic'], sloupce), 1):
+            ws.column_dimensions[get_column_letter(i)].width = sirka
+            c = WriteOnlyCell(ws, value=text)
+            for atribut, hodnota in styly[styl].items():
+                setattr(c, atribut, hodnota)
+            hlavicka.append(c)
+        ws.append(hlavicka)
+        cur = conn.cursor(buffered=False)
+        cur.execute(f'SELECT datum, misto, data {podminka} ORDER BY datum, id', params)
+        pocet = 0
+        for datum, misto, data in cur:
+            radek = json.loads(data)
+            if povolene is not None and _sort_kod(radek[i_sort]) not in povolene:
+                continue
+            bunka = WriteOnlyCell(ws, value=datum)
+            bunka.number_format = 'd.m.yyyy'
+            ws.append(radek + [bunka] + ([misto] if spec.get('pobocka') else []))
+            pocet += 1
+        cur.close()
+        buf = io.BytesIO()
+        wb.save(buf)      # i při nule řádků — neuložený proudový sešit sype chyby do logu
+        if not pocet:
+            return None, 0, 'Za zvolené období nejsou žádná data vašich sortimentů.'
+        return buf.getvalue(), pocet, None
+    except Exception as e:
+        return None, 0, f'Chyba exportu: {e}'
+    finally:
+        conn.close()
+
+
+def _archiv_mesice_sync(sada: str) -> list:
+    """[(rok, měsíc, počet řádků)] už importovaných měsíců sady, nejnovější první."""
+    conn = intranet_data.get_db_connection()
+    if not conn:
+        return []
+    try:
+        cur = conn.cursor()
+        cur.execute(f'SELECT YEAR(datum), MONTH(datum), COUNT(*) FROM {_ARCHIV_TABULKA} '
+                    'WHERE sada=%s GROUP BY 1, 2 ORDER BY 1 DESC, 2 DESC', (sada,))
+        return cur.fetchall()
+    except Exception as e:
+        print(f'[Monitory] Přehled měsíců bez OP: {e}')
+        return []
     finally:
         conn.close()
 
@@ -1487,12 +1753,7 @@ async def vykresli_monitor(user_id, user_name: str, vsechna_prava):
 @refreshable_na_klienta
 async def _vykresli_typ(typ: str, user_id, user_name: str, vsechna_prava):
     spec = MONITORY[typ]
-    tabulka = spec['tabulka']
-    vidi, psat_vse, je_admin, smi_vkladat = prava_typu(typ, vsechna_prava)
-
-    meta = await asyncio.to_thread(_nacti_meta, tabulka)
-    vsechny_styly = await asyncio.to_thread(_nacti_styly, tabulka)
-    listy = [l for l in spec['listy'] if l in meta] or list(meta.keys())
+    vidi, _, je_admin, smi_vkladat = prava_typu(typ, vsechna_prava)
 
     def _zpet():
         app.storage.user['monitor_typ'] = None
@@ -1503,6 +1764,36 @@ async def _vykresli_typ(typ: str, user_id, user_name: str, vsechna_prava):
             .tooltip('Zpět na přehled monitorů')
         ui.icon('monitor_heart', size='2.2rem').classes('text-sky-600')
         ui.label(f'Monitor {spec["nazev"]}').classes('text-3xl font-extrabold text-gray-800')
+
+    # Sekce „bez OP" (Kupi, Makro): import kdo smí nahrávat; export správce celý,
+    # čtenář s právy sortimentů jen svoje řádky ze sad se sloupcem sortimentu.
+    sady = [s for s, sp in ARCHIVY.items() if sp['monitor'] == typ]
+    povolene = None if je_admin else povolene_sorty(vsechna_prava)
+    sady_imp = sady if smi_vkladat else []
+    sady_exp = sady if povolene is None else \
+        [s for s in sady if vidi and povolene and _archiv_sort_idx(s) is not None]
+    if not sady_imp and not sady_exp:
+        await _vykresli_obsah_typu(typ, user_id, user_name, vsechna_prava)
+        return
+    with ui.tabs().props('align=left active-color=primary indicator-color=primary') \
+            .classes('w-full border-b border-gray-200') as tabs:
+        ui.tab('monitor', label='📈 Monitor')
+        ui.tab('bez_op', label=f'📦 {ARCHIVY[sady[0]]["nazev"]} bez OP')
+    with ui.tab_panels(tabs, value='monitor').classes('w-full pt-4'):
+        with ui.tab_panel('monitor'):
+            await _vykresli_obsah_typu(typ, user_id, user_name, vsechna_prava)
+        with ui.tab_panel('bez_op'):
+            _vykresli_bez_op(sady_imp, sady_exp, user_name, povolene)
+
+
+async def _vykresli_obsah_typu(typ: str, user_id, user_name: str, vsechna_prava):
+    spec = MONITORY[typ]
+    tabulka = spec['tabulka']
+    vidi, psat_vse, je_admin, smi_vkladat = prava_typu(typ, vsechna_prava)
+
+    meta = await asyncio.to_thread(_nacti_meta, tabulka)
+    vsechny_styly = await asyncio.to_thread(_nacti_styly, tabulka)
+    listy = [l for l in spec['listy'] if l in meta] or list(meta.keys())
 
     # Vkladatel bez práva čtení: končíme dřív, než se sáhne na řádky — do UI
     # se tak nemá co propsat (žádný grid, export ani počty).
@@ -1883,3 +2174,140 @@ def _smazat_button(typ: str, user_name: str, refresh_fn):
 
     ui.button('Smazat data', icon='delete_forever', on_click=_otevri) \
         .props('outline no-caps color=red dense')
+
+
+# ============================================================
+# ==                ARCHIV BEZ OP — ZÁLOŽKA                 ==
+# ============================================================
+
+def _vykresli_bez_op(sady_imp: list, sady_exp: list, user_name: str, povolene):
+    """Záložka „bez OP" u Kupi a Makra: jeden společný import (Makro × Promo
+    pozná sám podle souboru), export po sadách — víc sad → podzáložky.
+    `povolene` = sortimenty nákupčího, export pak nese jen jeho řádky; None = správce."""
+    obnov = {}    # sada → znovunačtení importovaných měsíců v jejím exportu
+    if sady_imp:
+        _archiv_import_karta(sady_imp, user_name, obnov)
+    if len(sady_exp) == 1:
+        obnov[sady_exp[0]] = _archiv_export_karta(sady_exp[0], user_name, povolene)
+    if len(sady_exp) < 2:
+        return
+    with ui.tabs().props('align=left active-color=primary indicator-color=primary') \
+            .classes('w-full border-b border-gray-200') as tabs:
+        for s in sady_exp:
+            ui.tab(s, label=ARCHIVY[s]['nazev'])
+    with ui.tab_panels(tabs, value=sady_exp[0]).classes('w-full pt-4'):
+        for s in sady_exp:
+            with ui.tab_panel(s):
+                obnov[s] = _archiv_export_karta(s, user_name, povolene)
+
+
+def _archiv_import_karta(sady: list, user_name: str, obnov: dict):
+    dnes = datetime.date.today()
+    cekajici = []    # (jméno, bajty) — nahrané, čekají na „Importovat"
+
+    with ui.card().classes('p-6 rounded-2xl gap-3').style('max-width: 560px;'):
+        ui.label('Import').classes('text-base font-bold text-gray-700')
+        inp_datum = ui.input(ARCHIVY[sady[0]]['navic'][0].capitalize(), value=dnes.isoformat()) \
+            .props('type=date outlined dense').classes('w-56')
+        seznam = ui.label('').classes('text-sm text-gray-600')
+
+        async def _on_upload(e):
+            raw, jmeno = await _nacti_upload(e)
+            up.reset()
+            if raw is None:
+                ui.notify('Nepodařilo se načíst obsah souboru.', type='negative')
+                return
+            cekajici.append((jmeno or 'soubor.xlsx', raw))
+            seznam.set_text('Připraveno: ' + ', '.join(j for j, _ in cekajici))
+            btn_import.set_visibility(True)
+
+        up = ui.upload(on_upload=_on_upload, auto_upload=True, multiple=True,
+                       max_file_size=50_000_000, label='Vybrat soubory .xlsx') \
+            .props('accept=.xlsx').classes('w-full')
+
+        async def _importuj():
+            datum = (inp_datum.value or '').strip()
+            soubory = list(cekajici)
+            cekajici.clear()
+            seznam.set_text('')
+            btn_import.set_visibility(False)
+            kol_dlg, _, _ = prekryv_kolecko('Importuji…', procenta=False)
+            kol_dlg.open()
+            vysledky = []
+            try:
+                for jmeno, raw in soubory:
+                    vysledky.append((jmeno, *await asyncio.to_thread(
+                        _archiv_import_sync, raw, sady, datum, jmeno, user_name)))
+            finally:
+                kol_dlg.close()
+            for jmeno, sada, pridano, nahrazeno, pobocka, err in vysledky:
+                if err:
+                    ui.notify(f'{jmeno}: {err}', type='negative', timeout=10000)
+                    continue
+                kde = f'{ARCHIVY[sada]["nazev"]} {pobocka}'.strip()
+                navic = f', nahrazeno {nahrazeno} řádků se stejným datem' if nahrazeno else ''
+                intranet_logger.log_activity(
+                    user_name, 'Monitor', f'Import bez OP – {kde} {datum}: {pridano} řádků{navic}')
+                ui.notify(f'{kde} {datum}: přidáno {pridano} řádků{navic}.',
+                          type='positive', position='top-right', timeout=6000)
+            for s in {v[1] for v in vysledky if not v[5] and v[1] in obnov}:
+                await obnov[s]()
+
+        btn_import = ui.button('Importovat', icon='play_arrow', on_click=_importuj) \
+            .props('unelevated no-caps').classes('bg-blue-600 text-white')
+        btn_import.set_visibility(False)
+
+
+def _archiv_export_karta(sada: str, user_name: str, povolene=None):
+    """Karta exportu jedné sady; vrací funkci, která znovu načte importované měsíce."""
+    dnes = datetime.date.today()
+    with ui.card().classes('p-6 rounded-2xl gap-3').style('max-width: 560px;'):
+        ui.label('Export').classes('text-base font-bold text-gray-700')
+        # Klíč volby je rovnou „od|do" měsíce — výběr jen předvyplní období níže.
+        vyber_mesic = ui.select({}, label='Importované měsíce') \
+            .props('outlined dense').classes('w-full')
+
+        def _na_mesic(e):
+            if e.value:
+                inp_od.value, inp_do.value = e.value.split('|')
+        vyber_mesic.on_value_change(_na_mesic)
+
+        async def _nacti_mesice():
+            mesice = await asyncio.to_thread(_archiv_mesice_sync, sada)
+            vyber_mesic.set_options({
+                f'{datetime.date(r, m, 1)}|{datetime.date(r, m, calendar.monthrange(r, m)[1])}':
+                    f'{m:02d}/{r} — {n:,} řádků'.replace(',', ' ')
+                for r, m, n in mesice}, value=vyber_mesic.value)
+
+        ui.timer(0, _nacti_mesice, once=True)
+        with ui.row().classes('items-center gap-2 w-full no-wrap'):
+            inp_od = ui.input('Od', value=dnes.replace(month=1, day=1).isoformat()) \
+                .props('type=date outlined dense').classes('flex-1')
+            inp_do = ui.input('Do', value=dnes.isoformat()) \
+                .props('type=date outlined dense').classes('flex-1')
+
+        async def _exportuj():
+            od, do = (inp_od.value or '').strip(), (inp_do.value or '').strip()
+            if not od or not do or od > do:
+                ui.notify('Zadejte platné období (Od ≤ Do).', type='warning')
+                return
+            kol_dlg, _, _ = prekryv_kolecko('Připravuji export…', procenta=False)
+            kol_dlg.open()
+            try:
+                data, pocet, err = await asyncio.to_thread(
+                    _archiv_export_sync, sada, od, do, povolene)
+            finally:
+                kol_dlg.close()
+            if err:
+                ui.notify(err, type='negative', timeout=8000)
+                return
+            intranet_sankce._stahni_pres_http(
+                data, f'{ARCHIVY[sada]["nazev"]}_bez_OP_{od}_{do}.xlsx')
+            intranet_logger.log_activity(
+                user_name, 'Monitor',
+                f'Export bez OP – {ARCHIVY[sada]["nazev"]} {od}–{do}: {pocet} řádků')
+
+        ui.button('Exportovat .xlsx', icon='download', on_click=_exportuj) \
+            .props('color=secondary outline no-caps')
+
+    return _nacti_mesice
