@@ -55,6 +55,23 @@ def _spoj_smtp(smtp):
     return server
 
 
+def max_velikost_zpravy():
+    """Limit velikosti zprávy, který SMTP server hlásí v EHLO (SIZE), v bajtech.
+    None = server ho nehlásí, nebo se nejde připojit."""
+    try:
+        smtp = intranet_data.nacti_smtp()
+        if not smtp["enabled"]:
+            return None
+        server = _spoj_smtp(smtp)
+        try:
+            return int(server.esmtp_features.get("size") or 0) or None
+        finally:
+            server.quit()
+    except Exception as e:
+        sys_log(f" -> Limit velikosti zprávy nejde zjistit: {e}")
+        return None
+
+
 def otestuj_spojeni():
     """Odešle kontrolní e-mail sám sobě (na smtp_user). Vrací (ok, hláška).
 

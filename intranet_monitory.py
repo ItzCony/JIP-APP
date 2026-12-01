@@ -26,7 +26,9 @@ Role (intranet_prava.py), pro každý monitor zvlášť:
 
 from nicegui import ui, app
 import intranet_data
+import intranet_emaily
 import intranet_logger
+import intranet_notifikace
 import intranet_sankce
 import intranet_sankce_rozesilka
 from intranet_ui_utils import prekryv_kolecko, refreshable_na_klienta
@@ -50,7 +52,6 @@ _s = intranet_sankce._s
 _cti_list_data = intranet_sankce._cti_list_data
 _parse_obdobi_z_nazvu = intranet_sankce._parse_obdobi_z_nazvu
 _obdobi_label = intranet_sankce._obdobi_label
-_export_xlsx = intranet_sankce._export_xlsx
 _zobraz_historii = intranet_sankce._zobraz_historii
 _nacti_upload = intranet_sankce_rozesilka._nacti_upload
 zapis_audit = intranet_sankce.zapis_audit
@@ -58,6 +59,7 @@ zapis_audit = intranet_sankce.zapis_audit
 _META_TABULKA = 'monitor_meta'
 _SABLONA_TABULKA = 'monitor_sablona'
 _SORT_TABULKA = intranet_data.MONITOR_SORT_TABULKA
+_ROZESLANO_TABULKA = 'monitor_rozeslano'
 
 # Sloupec s nákupním sortimentem. Listy ho pojmenovaly různě („nák-sort"
 # v Kupi/VO/Tamda/makro-akce, „nak" v makro-ceny) — bereme první, který
@@ -66,6 +68,12 @@ _SORT_TABULKA = intranet_data.MONITOR_SORT_TABULKA
 _SORT_KLICE = ('nak_sort', 'nak')
 # Prázdná hodnota a #N/A = nezařazené zboží. Vidí ho jen správce monitoru.
 _SORT_PRAZDNE = {'', '#n/a', 'n/a', '#nd', 'none', '-'}
+# Kód „není k dispozici" (u Makra XX a #N/A ve sloupcích nák-sort/nak) se při načtení
+# přepíše na tenhle text a řádek dostane příznak `_nedostupne`. Takové zboží
+# nepatří jednomu nákupčímu, ale všem: vidí ho každý a Export dat ho přidá
+# do souboru každého nákupčího.
+_NEDOSTUPNE = 'není k dispozici'
+_NAK_SLOUPEC = re.compile(r'nak(_|$)')
 
 # ── Konfigurace monitorů ─────────────────────────────────────
 # `listy`  – názvy listů v sešitu (porovnává se bez diakritiky a velikosti
@@ -82,6 +90,11 @@ MONITORY = OrderedDict([
     ('makro', {
         'nazev': 'MAKRO', 'emoji': '🏬', 'tabulka': 'monitor_makro',
         'listy': ('makro-akce', 'makro-ceny'), 'klic': ('kod', 'k2', 'ean', 'id'),
+        # „XX" i „#N/A" ve sloupcích nákupčího = zboží není k dispozici (viz
+        # _NEDOSTUPNE). Makro rozdělení dělá z XX =NA() a #N/A dává všem.
+        'nedostupne': ('XX', '#N/A'),
+        # Export dat podle „makro rozdělení.xlsm" — viz _rozdel_dle_makra.
+        'export_dat_makrem': True,
         'border': 'border-amber-200', 'btn': 'bg-amber-600 hover:bg-amber-700',
     }),
     ('vo', {
@@ -97,6 +110,11 @@ MONITORY = OrderedDict([
         # Hustší grid: písmo, šířky a výšky × 0,8 (jen obrazovka, export ne).
         'meritko': 0.8,
         'border': 'border-sky-200', 'btn': 'bg-sky-600 hover:bg-sky-700',
+    }),
+    # Jen archiv (sada „itesco" v ARCHIVY) — žádná sestava, grid ani vyjádření.
+    ('itesco', {
+        'nazev': 'iTesco', 'emoji': '🧺', 'jen_archiv': True,
+        'border': 'border-red-200', 'btn': 'bg-red-600 hover:bg-red-700',
     }),
 ])
 
@@ -452,7 +470,7 @@ def inicializace_monitor_db():
         return
     try:
         cur = conn.cursor()
-        for spec in MONITORY.values():
+        for spec in (s for s in MONITORY.values() if not s.get('jen_archiv')):
             cur.execute(f"""
                 CREATE TABLE IF NOT EXISTS {spec['tabulka']} (
                     id INT AUTO_INCREMENT PRIMARY KEY,
@@ -505,6 +523,19 @@ def inicializace_monitor_db():
                 prvni_videno DATETIME DEFAULT CURRENT_TIMESTAMP,
                 posledni_videno DATETIME DEFAULT CURRENT_TIMESTAMP
                                     ON UPDATE CURRENT_TIMESTAMP
+            ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
+        """)
+        # Kdo kdy rozeslal oznámení o období (zvoneček / Rozeslat vše).
+        cur.execute(f"""
+            CREATE TABLE IF NOT EXISTS {_ROZESLANO_TABULKA} (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                typ VARCHAR(20) NOT NULL,
+                druh VARCHAR(10) NOT NULL,
+                obdobi VARCHAR(60) NOT NULL,
+                prijemcu INT NOT NULL DEFAULT 0,
+                kdo VARCHAR(255),
+                kdy DATETIME DEFAULT CURRENT_TIMESTAMP,
+                INDEX idx_typ (typ, druh)
             ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
         """)
         # Archiv „bez OP" (viz ARCHIVY). Index (sada, datum) nese i id, takže
@@ -676,7 +707,7 @@ def _nacti_meta(tabulka: str) -> dict:
         conn.close()
 
 
-def _nacti(tabulka: str, list_nazev: str = None) -> list:
+def _nacti(tabulka: str, list_nazev: str = None, obdobi: str = None) -> list:
     """Řádky sestavy: JSON `data` rozbalené do plochého dictu pro grid."""
     conn = intranet_data.get_db_connection()
     if not conn:
@@ -684,13 +715,18 @@ def _nacti(tabulka: str, list_nazev: str = None) -> list:
     try:
         cur = conn.cursor(dictionary=True)
         sql = (f'SELECT id,obdobi,list_nazev,row_hash,data,vyjadreni,vyjadreni_by,'
-               f'vyjadreni_at FROM {tabulka}')
+               f'vyjadreni_at FROM {tabulka} WHERE 1=1')
         params = ()
         if list_nazev:
-            sql += ' WHERE list_nazev=%s'
-            params = (list_nazev,)
+            sql += ' AND list_nazev=%s'
+            params += (list_nazev,)
+        if obdobi:
+            sql += ' AND obdobi=%s'
+            params += (obdobi,)
         sql += ' ORDER BY obdobi_od DESC, id ASC'
         cur.execute(sql, params)
+        nedostupne = next((s.get('nedostupne') for s in MONITORY.values()
+                           if s.get('tabulka') == tabulka), None)
         rows = []
         for r in cur.fetchall():
             try:
@@ -698,6 +734,15 @@ def _nacti(tabulka: str, list_nazev: str = None) -> list:
             except Exception:
                 data = {}
             radek = dict(data)
+            if nedostupne:
+                for k, v in data.items():
+                    if _NAK_SLOUPEC.match(k) and _s(v).strip().upper() in nedostupne:
+                        radek[k] = _NEDOSTUPNE
+                # Všem patří jen podle sloupce, kterým se dělí (u Makra nak-sort
+                # / nak) — #N/A v jiném sloupci nákupčího (nak_2) řádek nikomu nepřidá.
+                k_sort = next((k for k in _SORT_KLICE if k in data), None)
+                if k_sort and radek.get(k_sort) == _NEDOSTUPNE:
+                    radek['_nedostupne'] = True
             radek.update({
                 'id': r['id'], 'obdobi': r['obdobi'], 'list_nazev': r['list_nazev'],
                 'row_hash': r['row_hash'], 'vyjadreni': r['vyjadreni'] or '',
@@ -977,12 +1022,24 @@ ARCHIVY = OrderedDict([
                'hlavicka': (None, [(13.14, 'promo_ram'), (2.43, 'promo_ram'), (66.71, 'promo_ram'),
                                    (1, 'promo')] + [(1, 'promo_ram')] * 5
                             + [(15.57, 'promo_ram'), (14.71, 'makro_stred'), (12, 'makro')])}),
+    # iTesco (vzor „itesco.xlsx"): hlavička začíná „Kategorie", výchozí písmo sešitu
+    # Calibri 12, Cena (text) zarovnaná vpravo s formátem Kč, datum v krátkém formátu
+    # Excelu (č. 14) a sloupec „datum" v hlavičce bez stylu.
+    ('itesco', {'monitor': 'itesco', 'nazev': 'iTesco', 'list': 'data', 'prvni': 'kategorie',
+                'sloupce': ['Kategorie', 'Název položky', 'Cena', 'Cena za jednotku', 'Akce',
+                            'Cena AKCE', 'Kód zboží', 'URL'],
+                'navic': ['datum'], 'soubor': 'iTesco',
+                'pismo': 12, 'format_data': 'mm-dd-yy',
+                'formaty': {2: ('#,##0.00\\ "Kč"', 'right')},
+                'hlavicka': (None, [(29, 'itesco'), (89.75, 'itesco'), (10.25, 'itesco'),
+                                    (14, 'itesco'), (39.125, 'itesco'), (12.125, 'itesco'),
+                                    (3.5, 'itesco'), (4.375, 'itesco'), (10.125, None)])}),
 ])
 
 
 def _styly_hlavicky() -> dict:
     """Styly buněk hlavičky exportu bez OP okopírované ze vzorových archivů
-    („Kupi 2024-2026.xlsx", „Archiv Makro akce i běžné ceny 2026.xlsx")."""
+    („Kupi 2024-2026.xlsx", „Archiv Makro akce i běžné ceny 2026.xlsx", „itesco.xlsx")."""
     from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
     t = Side(style='thin')
     ram = Border(left=t, right=t, top=t, bottom=t)
@@ -1010,12 +1067,14 @@ def _styly_hlavicky() -> dict:
         'makro': dict(font=calibri(), alignment=al(zalom=True)),
         'promo_ram': dict(font=calibri(tucne=True), alignment=al('center'), border=ram),
         'promo': dict(font=calibri(tucne=True), alignment=al('center')),
+        'itesco': dict(font=calibri(tucne=True), alignment=al('center'), border=ram),
     }
 
 
 def _archiv_radky(raw: bytes, sady: list) -> tuple:
     """(sada, seznam řádků jako JSON, chyba|None) z prvního listu sešitu. Sadu
-    pozná podle počtu sloupců hlavičky (Makro 15 × Promo 10)."""
+    pozná podle počtu sloupců hlavičky (Makro 15 × Promo 10) a jejího začátku
+    (`prvni`, výchozí „kód")."""
     import openpyxl
     try:
         wb = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
@@ -1026,12 +1085,14 @@ def _archiv_radky(raw: bytes, sady: list) -> tuple:
         hlavicka = list(next(rows, None) or [])
         while hlavicka and hlavicka[-1] is None:
             hlavicka.pop()
-        sada = next((s for s in sady if len(ARCHIVY[s]['sloupce']) == len(hlavicka)), None)
-        if sada is None or not _norm(hlavicka[0]).startswith('kod'):
-            cekam = ' nebo '.join(f'{len(ARCHIVY[s]["sloupce"])} ({ARCHIVY[s]["nazev"]})'
+        sada = next((s for s in sady if len(ARCHIVY[s]['sloupce']) == len(hlavicka)
+                     and _norm(hlavicka[0]).startswith(ARCHIVY[s].get('prvni', 'kod'))), None)
+        if sada is None:
+            cekam = ' nebo '.join(f'„{ARCHIVY[s]["sloupce"][0]}…" v počtu '
+                                  f'{len(ARCHIVY[s]["sloupce"])} ({ARCHIVY[s]["nazev"]})'
                                   for s in sady)
             return None, [], (f'Soubor nemá známou strukturu: čekám sloupce začínající '
-                              f'„Kód…" v počtu {cekam}, v souboru je {len(hlavicka)}.')
+                              f'{cekam}, v souboru je {len(hlavicka)}.')
         spec = ARCHIVY[sada]
         n = len(spec['sloupce'])
         povinny = spec.get('povinny')
@@ -1099,17 +1160,24 @@ def _archiv_sort_idx(sada: str):
                  if _norm(s) in _SORT_KLICE), None)
 
 
-def _archiv_export_sync(sada: str, od_iso: str, do_iso: str, povolene=None) -> tuple:
+def _archiv_export_sync(sada: str, od_iso: str, do_iso: str, povolene=None,
+                        po_nakupcich: bool = False) -> tuple:
     """(bajty .xlsx, počet řádků, chyba|None). Řádky jdou z DB proudem rovnou do
     write-only sešitu — rok Makra má ~700 tisíc řádků a v paměti by se nevešel.
-    `povolene` = kódy sortimentů nákupčího; None = správce, bez filtru."""
+    `povolene` = kódy sortimentů nákupčího; None = správce, bez filtru.
+    `po_nakupcich` = Export dat: místo jednoho .xlsx vrátí ZIP se sešitem pro
+    každý kód sortimentu (limit řádků Excelu pak platí na sešit, ne na celek)."""
     from openpyxl import Workbook
     from openpyxl.cell import WriteOnlyCell
+    from openpyxl.styles import Alignment, Font
     from openpyxl.utils import get_column_letter
+    from openpyxl.utils.indexed_list import IndexedList
     spec = ARCHIVY[sada]
     i_sort = _archiv_sort_idx(sada)
     if povolene is not None and (i_sort is None or not povolene):
         return None, 0, 'Nemáte přiřazený nákupní sortiment pro tento export.'
+    if po_nakupcich and i_sort is None:
+        return None, 0, 'Archiv nemá sloupec nákupčího — po nákupčích rozdělit nejde.'
     podminka = f'FROM {_ARCHIV_TABULKA} WHERE sada=%s AND datum BETWEEN %s AND %s'
     params = (sada, od_iso, do_iso)
     conn = intranet_data.get_db_connection()
@@ -1122,41 +1190,86 @@ def _archiv_export_sync(sada: str, od_iso: str, do_iso: str, povolene=None) -> t
         cur.close()
         if not pocet:
             return None, 0, 'Za zvolené období nejsou žádná data.'
-        if pocet > _EXCEL_MAX_RADKU:
+        if pocet > _EXCEL_MAX_RADKU and not po_nakupcich:
             return None, pocet, (f'{pocet} řádků se do jednoho listu Excelu nevejde '
                                  f'— zužte období.')
-        wb = Workbook(write_only=True)
-        ws = wb.create_sheet(spec['list'])
         vyska, sloupce = spec['hlavicka']
         styly = _styly_hlavicky()
-        ws.freeze_panes = 'A2'
-        if vyska:
-            ws.row_dimensions[1].height = vyska
-        hlavicka = []
-        for i, (text, (sirka, styl)) in enumerate(zip(spec['sloupce'] + spec['navic'], sloupce), 1):
-            ws.column_dimensions[get_column_letter(i)].width = sirka
-            c = WriteOnlyCell(ws, value=text)
-            for atribut, hodnota in styly[styl].items():
-                setattr(c, atribut, hodnota)
-            hlavicka.append(c)
-        ws.append(hlavicka)
+
+        def _novy_sesit():
+            wb = Workbook(write_only=True)
+            if spec.get('pismo'):
+                # Výchozí písmo sešitu (font č. 0) — buňky bez stylu ho dědí, takže
+                # se nemusí stylovat statisíce datových buněk po jedné.
+                wb._fonts = IndexedList([Font(name='Calibri', sz=spec['pismo'], family=2,
+                                              scheme='minor')])
+            ws = wb.create_sheet(spec['list'])
+            ws.freeze_panes = 'A2'
+            if vyska:
+                ws.row_dimensions[1].height = vyska
+            hlavicka = []
+            for i, (text, (sirka, styl)) in enumerate(zip(spec['sloupce'] + spec['navic'], sloupce), 1):
+                ws.column_dimensions[get_column_letter(i)].width = sirka
+                c = WriteOnlyCell(ws, value=text)
+                for atribut, hodnota in (styly[styl] if styl else {}).items():
+                    setattr(c, atribut, hodnota)
+                hlavicka.append(c)
+            ws.append(hlavicka)
+            return wb, ws
+
+        # Sešity podle klíče: kód sortimentu (Export dat), jinak jediný pod None —
+        # ten vzniká hned, aby i bez řádků vyšel platný soubor.
+        # Hodnota = [sešit, list, kód jak stál v archivu, počet řádků].
+        sesity = {} if po_nakupcich else {None: [*_novy_sesit(), '', 0]}
+        format_data = spec.get('format_data', 'd.m.yyyy')
+        formaty = {i: (fmt, Alignment(horizontal=vodorovne))
+                   for i, (fmt, vodorovne) in spec.get('formaty', {}).items()}
         cur = conn.cursor(buffered=False)
         cur.execute(f'SELECT datum, misto, data {podminka} ORDER BY datum, id', params)
         pocet = 0
+        chyba = None
         for datum, misto, data in cur:
+            if chyba:
+                continue      # proudový kurzor se musí dočíst, jinak spadne close()
             radek = json.loads(data)
-            if povolene is not None and _sort_kod(radek[i_sort]) not in povolene:
+            kod = _sort_kod(radek[i_sort]) if i_sort is not None else ''
+            if povolene is not None and kod not in povolene:
                 continue
+            klic = kod if po_nakupcich else None
+            sesit = sesity.get(klic)
+            if sesit is None:
+                sesit = sesity[klic] = [*_novy_sesit(), _s(radek[i_sort]).strip(), 0]
+            if sesit[3] >= _EXCEL_MAX_RADKU:
+                chyba = (f'Nákupčí {sesit[2] or "bez kódu"} má víc řádků, než se vejde '
+                         f'do jednoho listu Excelu — zužte období.')
+                continue
+            ws = sesit[1]
+            for i, (fmt, zarovnani) in formaty.items():
+                if radek[i] is not None:
+                    radek[i] = WriteOnlyCell(ws, value=radek[i])
+                    radek[i].number_format = fmt
+                    radek[i].alignment = zarovnani
             bunka = WriteOnlyCell(ws, value=datum)
-            bunka.number_format = 'd.m.yyyy'
+            bunka.number_format = format_data
             ws.append(radek + [bunka] + ([misto] if spec.get('pobocka') else []))
+            sesit[3] += 1
             pocet += 1
         cur.close()
-        buf = io.BytesIO()
-        wb.save(buf)      # i při nule řádků — neuložený proudový sešit sype chyby do logu
+        vystup = []
+        for klic in sorted(sesity, key=lambda k: (not k, k or '')):   # nezařazené na konec
+            wb, _, puvodni, _ = sesity[klic]
+            buf = io.BytesIO()
+            wb.save(buf)      # vždy — neuložený proudový sešit sype chyby do logu
+            vystup.append((klic, puvodni, buf.getvalue()))
+        if chyba:
+            return None, pocet, chyba
         if not pocet:
             return None, 0, 'Za zvolené období nejsou žádná data vašich sortimentů.'
-        return buf.getvalue(), pocet, None
+        if not po_nakupcich:
+            return vystup[0][2], pocet, None
+        zaklad = f'{spec.get("soubor", spec["nazev"] + "_bez_OP")}_{od_iso}_{do_iso}'
+        return _zip_souboru([(_soubor_nakupciho(zaklad, kod, puvodni, 'xlsx'), bajty)
+                             for kod, puvodni, bajty in vystup]), pocet, None
     except Exception as e:
         return None, 0, f'Chyba exportu: {e}'
     finally:
@@ -1271,7 +1384,116 @@ def filtruj_dle_sortimentu(radky: list, sloupce: list, vsechna_prava,
     povolene = povolene_sorty(vsechna_prava)
     if not povolene:
         return []
-    return [r for r in radky if _sort_kod(r.get(klic)) in povolene]
+    return [r for r in radky
+            if _sort_kod(r.get(klic)) in povolene or r.get('_nedostupne')]
+
+
+# ── Export dat: soubor pro každého nákupčího ─────────────────
+# Kód sortimentu (CK, DR, NP…) je zároveň kód nákupčího, takže „po nákupčích"
+# = jeden sešit na kód, všechny v jednom ZIPu. Zboží bez kódu dostane vlastní
+# sešit, ať se při rozesílání nic neztratí.
+
+def _rozdel_po_nakupcich(data: list, k_sort: str) -> list:
+    """[(kód, kód jak stál v listu, řádky)] — nákupčí podle abecedy, nezařazené
+    ('') na konci. Řádky „není k dispozici" jdou do souboru každého nákupčího;
+    do nezařazených jen tehdy, když žádný nákupčí není. Pořadí řádků zůstává."""
+    puvodni = {}
+    for r in data:
+        if not r.get('_nedostupne'):
+            p = _s(r.get(k_sort)).strip()
+            puvodni.setdefault(_sort_kod(p), p)
+    kody = sorted(k for k in puvodni if k)
+    vystup = [(kod, puvodni[kod],
+               [r for r in data if r.get('_nedostupne') or _sort_kod(r.get(k_sort)) == kod])
+              for kod in kody]
+    zbytek = [r for r in data if not _sort_kod(r.get(k_sort))
+              and (not r.get('_nedostupne') or not kody)]
+    if zbytek:
+        vystup.append(('', '', zbytek))
+    return vystup
+
+def _soubor_nakupciho(zaklad: str, kod: str, puvodni: str, pripona: str) -> str:
+    """Název sešitu v ZIPu: kód tak, jak stál v listu (DR, ne dr)."""
+    cast = intranet_sankce._safe_filename(puvodni) if kod else 'nezarazene'
+    return f'{zaklad}_{cast}.{pripona}'
+
+
+def _zip_souboru(soubory: list) -> bytes:
+    """[(název, bajty)] → bajty ZIPu."""
+    import zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as zf:
+        for nazev, bajty in soubory:
+            zf.writestr(nazev, bajty)
+    return buf.getvalue()
+
+
+# Makro podle „makro rozdělení.xlsm" (Sub UpravaSouboru): sešit pro každého
+# nákupčího s OBĚMA listy. Nákupčí = hodnota ve sloupci nak-sort (makro-akce)
+# / nak (makro-ceny); v sešitu zůstanou jeho řádky a řádky #N/A (u nás „není
+# k dispozici"), řádky bez nákupčího makro zahodí. Název souboru = sloupec D
+# číselníku (list „data", kód ve sloupci B); chybí-li tam kód, zůstane kód.
+_CISELNIK_NAKUPCICH = 'Aktuální číselník nákupčí sortiment.xlsx'
+_ciselnik_cache = {}   # cesta → (mtime, {kód: název})
+
+
+def _nazvy_nakupcich() -> dict:
+    """{kód (_sort_kod): název souboru} z číselníku v KontaktyASM; nejde-li přečíst, {}."""
+    import intranet_kontakty_asm
+    import openpyxl
+    cesta = intranet_kontakty_asm._cesta(_CISELNIK_NAKUPCICH)
+    try:
+        mtime = os.path.getmtime(cesta)
+    except OSError:
+        print(f'[monitory] Číselník nákupčích chybí ({cesta}) — soubory ponesou kód.')
+        return {}
+    hit = _ciselnik_cache.get(cesta)
+    if hit and hit[0] == mtime:
+        return hit[1]
+    nazvy = {}
+    try:
+        wb = openpyxl.load_workbook(cesta, read_only=True, data_only=True)
+        try:
+            ws = next((wb[s] for s in wb.sheetnames if _norm(s) == 'data'), wb.worksheets[0])
+            for r in ws.iter_rows(min_row=2, max_col=4, values_only=True):
+                kod = _sort_kod(r[1] if len(r) > 1 else None)
+                nazev = _s(r[3] if len(r) > 3 else None).strip()
+                if kod and nazev and kod not in nazvy:   # jako makro: platí první výskyt
+                    nazvy[kod] = nazev
+        finally:
+            wb.close()
+    except Exception as e:
+        print(f'[monitory] Číselník nákupčích nejde přečíst: {e}')
+        return {}
+    _ciselnik_cache[cesta] = (mtime, nazvy)
+    return nazvy
+
+
+def _jmeno_souboru(nazev: str) -> str:
+    """Název z číselníku jako část jména souboru — diakritika zůstává (jako
+    u makra), pryč jen znaky, které Windows v názvu nesnese."""
+    nazev = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', '_', _s(nazev)).strip(' .')
+    return nazev or 'nakupci'
+
+
+def _rozdel_dle_makra(listy: list, nazvy: dict) -> list:
+    """listy = [(list, sloupec nákupčího, řádky)] → [(název souboru, {list: řádky})].
+    Nákupčí se sbírají z obou listů. Kódy, které mají v číselníku stejný název,
+    jdou do jednoho sešitu (makro by druhým souborem přepsalo první)."""
+    skupiny = {}   # bezpečný název → [název, {kódy}]
+    for _, k_sort, rows in listy:
+        for r in rows:
+            if r.get('_nedostupne'):
+                continue
+            puvodni = _s(r.get(k_sort)).strip()
+            kod = _sort_kod(puvodni)
+            if kod:
+                nazev = _jmeno_souboru(nazvy.get(kod) or puvodni)
+                skupiny.setdefault(nazev.lower(), [nazev, set()])[1].add(kod)
+    return [(nazev, {ln: [r for r in rows
+                          if r.get('_nedostupne') or _sort_kod(r.get(k_sort)) in kody]
+                     for ln, k_sort, rows in listy})
+            for nazev, kody in sorted(skupiny.values(), key=lambda s: _norm(s[0]))]
 
 
 def _uloz_sortimenty(kody):
@@ -1307,21 +1529,50 @@ def _do_sablony(raw: bytes, pripona: str, list_nazev: str, sloupce: list,
     formáty a podmíněné formátování z originálu. Vrací bajty sešitu.
     `radkove` ({písmeno: [vlastnosti]}) jsou sloupce, kde se barva liší po
     řádcích — ty dostanou styl z `_styl` řádku místo vzoru z řádku 2."""
-    import copy
+    return _do_sablony_listy(raw, pripona, [(list_nazev, sloupce, rows, radkove)], extra)
+
+
+def _do_sablony_listy(raw: bytes, pripona: str, listy: list, extra: list) -> bytes:
+    """Jako `_do_sablony`, jen pro víc listů jednoho sešitu:
+    listy = [(název listu, sloupce, řádky, radkove)]. Ostatní listy šablony
+    zmizí. U jediného listu, který v šabloně chybí, poslouží první list;
+    u víc listů je chybějící list chyba (volající pak jede bez šablony)."""
     import openpyxl
+
+    wb = openpyxl.load_workbook(io.BytesIO(raw), data_only=False,
+                                keep_vba=(pripona == 'xlsm'))
+    cile = []
+    for list_nazev, sloupce, rows, radkove in listy:
+        jmeno = next((s for s in wb.sheetnames if _norm(s) == _norm(list_nazev)), None)
+        if jmeno is None and len(listy) > 1:
+            raise ValueError(f'Šablona nemá list „{list_nazev}".')
+        cile.append((wb[jmeno] if jmeno else wb.worksheets[0], sloupce, rows, radkove))
+    nechat = [c[0] for c in cile]
+    for s in wb.worksheets:
+        if not any(s is n for n in nechat):
+            wb.remove(s)
+    # Otevře se na prvním listu (makro: ws1.Activate) — a jen ten je vybraný,
+    # jinak by Excel listy seskupil.
+    for i, s in enumerate(wb.worksheets):
+        s.sheet_view.tabSelected = i == 0
+    wb.active = 0
+
+    for ws, sloupce, rows, radkove in cile:
+        _do_listu_sablony(ws, sloupce, rows, extra, radkove)
+
+    bio = io.BytesIO()
+    wb.save(bio)
+    return bio.getvalue()
+
+
+def _do_listu_sablony(ws, sloupce: list, rows: list, extra: list, radkove: dict = None):
+    """Naplní jeden list šablony (viz `_do_sablony`)."""
+    import copy
     from openpyxl.formatting.formatting import ConditionalFormattingList
     from openpyxl.formula.translate import Translator
     from openpyxl.styles import PatternFill
     from openpyxl.utils import column_index_from_string, get_column_letter
     from openpyxl.worksheet.formula import ArrayFormula
-
-    wb = openpyxl.load_workbook(io.BytesIO(raw), data_only=False,
-                                keep_vba=(pripona == 'xlsm'))
-    jmeno = next((s for s in wb.sheetnames if _norm(s) == _norm(list_nazev)), None)
-    ws = wb[jmeno] if jmeno else wb.worksheets[0]
-    for s in wb.worksheets:
-        if s is not ws:
-            wb.remove(s)
 
     # Řádek 2 je vzor: z něj beru vzorec i styl pro každý sloupec. Maticový
     # vzorec (Kupi má takový ve sloupci „nejvýhodnější NC") nese openpyxl jako
@@ -1373,16 +1624,22 @@ def _do_sablony(raw: bytes, pripona: str, list_nazev: str, sloupce: list,
             bunka.alignment = zarovnani
         hotove_styly[klic] = copy.copy(bunka._style)
 
+    # Vzorec se tokenizuje jednou na sloupec — translate_formula tokeny nemění,
+    # jen z nich skládá text pro cílový řádek (tokenizace byla půlka exportu).
+    prekladace = [Translator(f, origin=f'{get_column_letter(c)}2') if f else None
+                  for c, (f, _) in enumerate(sablona_vzorce, start=1)]
+    pismena = [get_column_letter(c) for c in range(1, n + 1)]
+
     for i, r in enumerate(rows):
         radek = 2 + i
         for c in range(1, n + 1):
             bunka = ws.cell(radek, c)
-            f, matice = sablona_vzorce[c - 1]
-            if f:
-                adresa = f'{get_column_letter(c)}{radek}'
-                prelozeny = Translator(f, origin=f'{get_column_letter(c)}2'
-                                       ).translate_formula(adresa)
-                bunka.value = ArrayFormula(adresa, prelozeny) if matice else prelozeny
+            prekladac = prekladace[c - 1]
+            if prekladac:
+                adresa = f'{pismena[c - 1]}{radek}'
+                prelozeny = prekladac.translate_formula(adresa)
+                bunka.value = (ArrayFormula(adresa, prelozeny) if sablona_vzorce[c - 1][1]
+                               else prelozeny)
             else:
                 bunka.value = r.get(sloupce[c - 1]['k'])
             bunka._style = styly_bunek[c - 1]
@@ -1423,10 +1680,6 @@ def _do_sablony(raw: bytes, pripona: str, list_nazev: str, sloupce: list,
 
     if ws.auto_filter.ref:
         ws.auto_filter.ref = f'A1:{get_column_letter(n + len(extra))}{posledni}'
-
-    bio = io.BytesIO()
-    wb.save(bio)
-    return bio.getvalue()
 
 
 def _pismeno(i: int) -> str:
@@ -1768,6 +2021,10 @@ async def _vykresli_typ(typ: str, user_id, user_name: str, vsechna_prava):
     # Sekce „bez OP" (Kupi, Makro): import kdo smí nahrávat; export správce celý,
     # čtenář s právy sortimentů jen svoje řádky ze sad se sloupcem sortimentu.
     sady = [s for s, sp in ARCHIVY.items() if sp['monitor'] == typ]
+    if spec.get('jen_archiv'):
+        # Sestava ani sloupec sortimentu tu nejsou — čtenář exportuje celý archiv.
+        _vykresli_bez_op(sady if smi_vkladat else [], sady if vidi else [], user_name, None)
+        return
     povolene = None if je_admin else povolene_sorty(vsechna_prava)
     sady_imp = sady if smi_vkladat else []
     sady_exp = sady if povolene is None else \
@@ -1798,14 +2055,19 @@ async def _vykresli_obsah_typu(typ: str, user_id, user_name: str, vsechna_prava)
     # Vkladatel bez práva čtení: končíme dřív, než se sáhne na řádky — do UI
     # se tak nemá co propsat (žádný grid, export ani počty).
     if not vidi:
+        # Kdo data nahrál, dá o nich vědět (zvoneček / Rozeslat vše), i když je sám nevidí.
+        obd_vklad = (await asyncio.to_thread(_seznam_obdobi, tabulka, listy[0])
+                     if listy and _sort_klic(meta[listy[0]]) else None)
         with ui.column().classes('items-center py-16 gap-3 w-full'):
             ui.icon('upload_file', size='4rem', color='grey-4')
             ui.label('Máte právo pouze nahrávat data.') \
                 .classes('text-xl text-gray-400 font-bold')
             ui.label('Sestavu si prohlédnout nemůžete — po importu ji uvidí '
                      'čtenáři monitoru.').classes('text-sm text-gray-400')
-            with ui.row().classes('w-full justify-center mt-2'):
+            with ui.row().classes('w-full justify-center items-center mt-2'):
                 _import_button(typ, user_name, _vykresli_typ.refresh)
+                if obd_vklad is not None:
+                    _zvonek_button(typ, user_id, user_name, obd_vklad, lambda: None, je_admin)
         return
 
     if not listy:
@@ -1859,7 +2121,11 @@ async def _vykresli_obsah_typu(typ: str, user_id, user_name: str, vsechna_prava)
         bez = sum(1 for r in data if not (r.get('vyjadreni') or '').strip())
         return f'Zobrazeno řádků: {len(data)} · bez vyjádření: {bez}'
 
-    async def _export():
+    zaklad_exportu = f'monitor_{typ}_{intranet_sankce._safe_filename(aktualni_list)}'
+    k_sort = _sort_klic(sloupce)    # bez sloupce sortimentu nejde Export dat rozdělit
+
+    async def _radky_exportu():
+        """Řádky tak, jak je uživatel vidí (filtry v hlavičkách, řazení); None = nic."""
         data = _zobrazene()
         ids = await intranet_sankce._viditelne_ids(grid)
         if ids:
@@ -1867,23 +2133,148 @@ async def _vykresli_obsah_typu(typ: str, user_id, user_name: str, vsechna_prava)
         if not data:
             ui.notify('Aktuální filtr nevrací žádné řádky — není co exportovat.',
                       type='warning', position='top', timeout=6000)
-            return
-        zaklad = f'monitor_{typ}_{intranet_sankce._safe_filename(aktualni_list)}'
-        sablona, pripona = await asyncio.to_thread(_nacti_sablonu, tabulka)
+            return None
+        return data
+
+    def _sesit(rows: list, sablona, pripona) -> tuple:
+        """(bajty, přípona) — přes uloženou šablonu, když selže, obyčejný .xlsx."""
         if sablona:
             try:
-                bajty = await asyncio.to_thread(
-                    _do_sablony, sablona, pripona, aktualni_list, sloupce, data,
+                return _do_sablony(
+                    sablona, pripona, aktualni_list, sloupce, rows,
                     [('Vyjádření', 'vyjadreni'), ('Zapsal', 'vyjadreni_by'),
                      ('Kdy', 'vyjadreni_at')],
-                    (vsechny_styly.get(aktualni_list) or {}).get('radkove'))
-                jmeno = f'{zaklad}_{datetime.datetime.now():%Y-%m-%d_%H%M}.{pripona}'
-                intranet_sankce._stahni_pres_http(bajty, jmeno)
-                return
+                    (vsechny_styly.get(aktualni_list) or {}).get('radkove')), pripona
             except Exception as e:
                 print(f'[monitory] Export ze šablony selhal ({e}) — jedu bez formátů.')
-        await _export_xlsx(_export_cols(sloupce, stav['obdobi'] is None), data, None,
-                           zaklad, spec['nazev'])
+        return intranet_sankce._xlsx_bytes(
+            _export_cols(sloupce, stav['obdobi'] is None), rows, None, spec['nazev']), 'xlsx'
+
+    async def _export():
+        data = await _radky_exportu()
+        if not data:
+            return
+        sablona, pripona = await asyncio.to_thread(_nacti_sablonu, tabulka)
+        bajty, pripona = await asyncio.to_thread(_sesit, data, sablona, pripona)
+        intranet_sankce._stahni_pres_http(
+            bajty, f'{zaklad_exportu}_{datetime.datetime.now():%Y-%m-%d_%H%M}.{pripona}')
+
+    def _sestav_makrem(pokrok=None) -> tuple:
+        """Makro podle „makro rozdělení.xlsm": pro každého nákupčího jeden sešit
+        s OBĚMA listy (jeho řádky + „není k dispozici"). Bere se celý zvolený
+        rozsah (období, „jen bez vyjádření") jako u makra — filtry v hlavičkách
+        gridu platí jen pro jeden list, tak se nepoužijí.
+        Vrací (bajty ZIPu, souborů, řádků)."""
+        def _rozsah(rows):
+            if stav['obdobi']:
+                rows = [r for r in rows if r.get('obdobi') == stav['obdobi']]
+            if stav['jen_bez']:
+                rows = [r for r in rows if not (r.get('vyjadreni') or '').strip()]
+            return rows
+
+        listy_dat = []   # (list, sloupce, sloupec nákupčího, řádky)
+        for ln in listy:
+            sl = meta.get(ln, [])
+            ks = _sort_klic(sl)
+            if not ks:
+                continue
+            rows = vsechny if ln == aktualni_list else filtruj_dle_sortimentu(
+                _nacti(tabulka, ln, stav['obdobi']), sl, vsechna_prava, je_admin)
+            listy_dat.append((ln, sl, ks, _rozsah(rows)))
+        skupiny = _rozdel_dle_makra([(ln, ks, rows) for ln, _, ks, rows in listy_dat],
+                                    _nazvy_nakupcich())
+        if not skupiny:
+            return None, 0, 0
+
+        sablona, pripona = _nacti_sablonu(tabulka)
+        extra = [('Vyjádření', 'vyjadreni'), ('Zapsal', 'vyjadreni_by'), ('Kdy', 'vyjadreni_at')]
+        zaklad = f'monitor_{typ}' + (f'_{intranet_sankce._safe_filename(stav["obdobi"])}'
+                                     if stav['obdobi'] else '')
+        soubory, radku = [], 0
+        for i, (nazev, po_listech) in enumerate(skupiny):
+            if pokrok:
+                pokrok(i / len(skupiny))
+            bajty = None
+            if sablona:
+                try:
+                    bajty = _do_sablony_listy(sablona, pripona, [
+                        (ln, sl, po_listech[ln], (vsechny_styly.get(ln) or {}).get('radkove'))
+                        for ln, sl, _, _ in listy_dat], extra)
+                    pri = pripona
+                except Exception as e:
+                    print(f'[monitory] Export dat ze šablony selhal ({e}) — jedu bez formátů.')
+            if bajty is None:
+                bajty = intranet_sankce._xlsx_bytes_listy([
+                    (ln, _export_cols(sl, stav['obdobi'] is None), po_listech[ln], None)
+                    for ln, sl, _, _ in listy_dat])
+                pri = 'xlsx'
+            soubory.append((f'{zaklad}-{nazev}.{pri}', bajty))
+            radku += sum(len(r) for r in po_listech.values())
+        return _zip_souboru(soubory), len(soubory), radku
+
+    async def _export_dat_makrem():
+        # Sešit na nákupčího trvá i několik sekund (každý nese i všechny řádky
+        # „není k dispozici") — ukazujeme procenta.
+        stav_pokrok = {'f': 0.0}
+        kol_dlg, kruh, kol_popisek = prekryv_kolecko('Připravuji export po nákupčích…')
+        kol_dlg.open()
+
+        def _tik():
+            kruh.set_value(stav_pokrok['f'] * 100)
+            kol_popisek.set_text(f'{stav_pokrok["f"] * 100:.0f} %')
+        casovac = ui.timer(0.3, _tik)
+        try:
+            bajty, souboru, radku = await asyncio.to_thread(
+                _sestav_makrem, lambda f: stav_pokrok.update(f=f))
+        except Exception as e:
+            ui.notify(f'Export dat selhal: {e}', type='negative', timeout=8000)
+            return
+        finally:
+            casovac.cancel()
+            kol_dlg.close()
+        if not souboru:
+            ui.notify('Ve zvoleném období není žádný řádek s nákupčím — není co exportovat.',
+                      type='warning', position='top', timeout=6000)
+            return
+        intranet_sankce._stahni_pres_http(
+            bajty, f'monitor_{typ}_po_nakupcich_{datetime.datetime.now():%Y-%m-%d_%H%M}.zip')
+        intranet_logger.log_activity(
+            user_name, 'Monitor',
+            f'Export dat po nákupčích – {spec["nazev"]}: {souboru} souborů, {radku} řádků')
+
+    async def _export_dat():
+        """Stejný export, jen rozdělený: ZIP se sešitem pro každého nákupčího."""
+        if spec.get('export_dat_makrem'):
+            await _export_dat_makrem()
+            return
+        data = await _radky_exportu()
+        if not data:
+            return
+        skupiny = _rozdel_po_nakupcich(data, k_sort)
+
+        def _sestav(sablona, pripona) -> bytes:
+            soubory = []
+            for kod, puvodni, rows in skupiny:
+                bajty, pri = _sesit(rows, sablona, pripona)
+                soubory.append((_soubor_nakupciho(zaklad_exportu, kod, puvodni, pri), bajty))
+            return _zip_souboru(soubory)
+
+        kol_dlg, _, _ = prekryv_kolecko('Připravuji export po nákupčích…', procenta=False)
+        kol_dlg.open()
+        try:
+            sablona, pripona = await asyncio.to_thread(_nacti_sablonu, tabulka)
+            bajty = await asyncio.to_thread(_sestav, sablona, pripona)
+        except Exception as e:
+            ui.notify(f'Export dat selhal: {e}', type='negative', timeout=8000)
+            return
+        finally:
+            kol_dlg.close()
+        intranet_sankce._stahni_pres_http(
+            bajty, f'{zaklad_exportu}_po_nakupcich_{datetime.datetime.now():%Y-%m-%d_%H%M}.zip')
+        intranet_logger.log_activity(
+            user_name, 'Monitor',
+            f'Export dat po nákupčích – {spec["nazev"]} / {aktualni_list}: '
+            f'{len(skupiny)} souborů, {len(data)} řádků')
 
     grid = None   # vzniká až pod lištou; spadne-li lišta, filtry nemají co plnit
 
@@ -1929,12 +2320,26 @@ async def _vykresli_obsah_typu(typ: str, user_id, user_name: str, vsechna_prava)
         _, kotva = intranet_sankce._kotva_tlacitko(
             f'monitor_{typ}_kotva_{_norm(aktualni_list)}', _defs_s_kotvou, lambda: grid,
             po_zmene=lambda g: ui.run_javascript(f'({_PO_KOTVE_JS})(getElement({g.id}).api)'))
+        if k_sort and smi_vkladat:
+            _zvonek_button(typ, user_id, user_name, obdobi_list, lambda: stav['obdobi'],
+                           je_admin)
 
         ui.space()
         info = ui.label(_info_text()).classes('text-sm text-gray-500')
         ui.button(icon='download', text='Export', on_click=_export) \
             .props('color=secondary outline dense no-caps') \
             .tooltip('Stáhne .xlsx podle aktuálního filtru (včetně filtrů v hlavičkách).')
+        if k_sort:
+            ui.button(icon='folder_zip', text='Export dat', on_click=_export_dat) \
+                .props('color=secondary outline dense no-caps') \
+                .tooltip('Stáhne ZIP: pro každého nákupčího jeden sešit se všemi listy '
+                         'za zvolené období (jako makro rozdělení), pojmenovaný podle '
+                         f'číselníku nákupčích. Řádky „{_NEDOSTUPNE}" dostane každý.'
+                         if spec.get('export_dat_makrem') else
+                         'Stáhne ZIP: pro každého nákupčího (kód sortimentu) zvlášť '
+                         '.xlsx podle aktuálního filtru.'
+                         + (f' Řádky „{_NEDOSTUPNE}" dostane každý nákupčí.'
+                            if spec.get('nedostupne') else ''))
         if smi_vkladat:
             _import_button(typ, user_name, _vykresli_typ.refresh)
         if je_admin:
@@ -2176,13 +2581,299 @@ def _smazat_button(typ: str, user_name: str, refresh_fn):
         .props('outline no-caps color=red dense')
 
 
+def _sorty_uzivatelu() -> dict:
+    """{id uživatele: [kód sortimentu, …]} podle práv monitor_sort_*."""
+    out = {}
+    for kod in intranet_data.ziskej_sortimenty_monitoru():
+        for uid in intranet_data.ziskej_uzivatele_s_pravem(pravo_sortimentu(kod)) or {}:
+            out.setdefault(int(uid), []).append(kod)
+    return out
+
+
+def _prijemci(ids, autor_id, sorty: dict) -> list:
+    """[(id, jméno, e-mail, [kódy sortimentů])] aktivních uživatelů z `ids`
+    kromě autora, podle jména."""
+    ids = {int(i) for i in ids or ()} - {int(autor_id)}
+    return sorted(((u['id'], u['jmeno_cele'], email, sorty.get(int(u['id']), []))
+                   for email, u in intranet_data.ziskej_vsechny_uzivatele().items()
+                   if int(u['id']) in ids and u['aktivni'] and email),
+                  key=lambda x: x[1])
+
+
+def _nakupci_monitoru(typ: str, autor_id) -> list:
+    """Nákupčí: právo na nákupní sortiment a zároveň přístup k monitoru."""
+    prava = [f'monitor_{typ}_{r}' for r in ('ctenar', 'zadatel', 'vkladatel', 'admin')]
+    sorty = _sorty_uzivatelu()
+    return _prijemci(set(sorty) & {int(i) for i in
+                                   intranet_data.ziskej_uzivatele_s_pravem(*prava, 'vse') or {}},
+                     autor_id, sorty)
+
+
+def _spravci_monitoru(typ: str, autor_id) -> list:
+    """Správci monitoru a SuperAdmini (`vse`) — bez sortimentů, dostanou vše."""
+    return _prijemci(intranet_data.ziskej_uzivatele_s_pravem(f'monitor_{typ}_admin', 'vse'),
+                     autor_id, {})
+
+
+def _kody_obdobi(typ: str, obdobi: str) -> set:
+    """Kódy nákupčích s vlastními řádky v období — tedy ti, komu Export dat
+    vyrobí soubor. Řádky „není k dispozici" se nepočítají."""
+    tabulka = MONITORY[typ]['tabulka']
+    meta = _nacti_meta(tabulka)
+    kody = set()
+    for ln in [l for l in MONITORY[typ]['listy'] if l in meta] or list(meta):
+        ks = _sort_klic(meta[ln])
+        if ks:
+            kody |= {_sort_kod(r.get(ks)) for r in _nacti(tabulka, ln, obdobi)
+                     if not r.get('_nedostupne')}
+    kody.discard('')
+    return kody
+
+
+def _rozeslano(typ: str, druh: str) -> dict:
+    """{období: (kdy, kdo)} posledního rozeslání daného druhu."""
+    conn = intranet_data.get_db_connection()
+    if not conn:
+        return {}
+    try:
+        cur = conn.cursor()
+        cur.execute(f'SELECT obdobi, kdy, kdo FROM {_ROZESLANO_TABULKA} '
+                    'WHERE typ=%s AND druh=%s ORDER BY kdy, id', (typ, druh))
+        out = {o: (kdy, kdo) for o, kdy, kdo in cur.fetchall()}
+        cur.close()
+        return out
+    except Exception as e:
+        print(f'[monitory] Historie rozeslání nejde načíst: {e}')
+        return {}
+    finally:
+        conn.close()
+
+
+def _zapis_rozeslani(typ: str, druh: str, obdobi: str, prijemcu: int, kdo: str):
+    conn = intranet_data.get_db_connection()
+    if not conn:
+        return
+    try:
+        cur = conn.cursor()
+        cur.execute(f'INSERT INTO {_ROZESLANO_TABULKA} (typ, druh, obdobi, prijemcu, kdo) '
+                    'VALUES (%s, %s, %s, %s, %s)', (typ, druh, obdobi, prijemcu, kdo))
+        conn.commit()
+        cur.close()
+    except Exception as e:
+        print(f'[monitory] Zápis rozeslání selhal: {e}')
+    finally:
+        conn.close()
+
+
+def _rozesli(typ: str, obdobi: str, prijemci: list, navic: str = '', priloha=None) -> int:
+    """Notifikace do zvonečku + e-mail každému z `prijemci`.
+    Vrací počet e-mailů, které se NEpodařilo odeslat."""
+    mon = MONITORY[typ]['nazev']
+    text = (f'Dobrý den,\n\ndo Monitoru {mon} byla nahrána data za období {obdobi}.{navic}\n\n'
+            f'Otevřít portál: {intranet_data.APP_URL}\n\n'
+            'Tato zpráva byla odeslána automaticky systémem MojeJIPka.')
+    chyb = 0
+    for uid, _, email, _ in prijemci:
+        intranet_notifikace.pridej(uid, f'Monitor {mon}: nahrána data za období {obdobi}.')
+        if not intranet_emaily.odesli_upozorneni_email(
+                email, f'Monitor {mon} – nahrána data za období {obdobi}', text,
+                prilohy=[priloha] if priloha else None):
+            chyb += 1
+    return chyb
+
+
+def _sestav_vse(typ: str, obdobi: str) -> tuple:
+    """(bajty ZIPu, název ZIPu, řádků) — celé období, všechny listy v jednom
+    sešitu, bez rozdělení na nákupčí. Bez řádků (None, None, 0)."""
+    spec = MONITORY[typ]
+    tabulka = spec['tabulka']
+    meta = _nacti_meta(tabulka)
+    styly = _nacti_styly(tabulka)
+    listy = [l for l in spec['listy'] if l in meta] or list(meta.keys())
+    dat = [(ln, meta[ln], _nacti(tabulka, ln, obdobi)) for ln in listy]
+    radku = sum(len(rows) for _, _, rows in dat)
+    if not radku:
+        return None, None, 0
+    sablona, pripona = _nacti_sablonu(tabulka)
+    bajty = None
+    if sablona:
+        try:
+            bajty = _do_sablony_listy(sablona, pripona, [
+                (ln, sl, rows, (styly.get(ln) or {}).get('radkove')) for ln, sl, rows in dat],
+                [('Vyjádření', 'vyjadreni'), ('Zapsal', 'vyjadreni_by'), ('Kdy', 'vyjadreni_at')])
+        except Exception as e:
+            print(f'[monitory] Rozeslat vše ze šablony selhalo ({e}) — jedu bez formátů.')
+    if bajty is None:
+        bajty = intranet_sankce._xlsx_bytes_listy(
+            [(ln, _export_cols(sl), rows, None) for ln, sl, rows in dat])
+        pripona = 'xlsx'
+    zaklad = f'monitor_{typ}_{intranet_sankce._safe_filename(obdobi)}'
+    return _zip_souboru([(f'{zaklad}.{pripona}', bajty)]), f'{zaklad}.zip', radku
+
+
+# Když SMTP server limit nehlásí: 10 MB celé zprávy projde skoro všude.
+_MAX_ZPRAVA = 10 * 1024 * 1024
+
+
+def _rozesli_vse(typ: str, obdobi: str, prijemci: list):
+    """ZIP celého období e-mailem správcům. Vrací (nedoručených e-mailů, poznámka),
+    None = bez dat. ZIP větší, než pošta pustí, nejde — e-mail odejde bez přílohy."""
+    bajty, nazev, radku = _sestav_vse(typ, obdobi)
+    if not radku:
+        return None
+    limit = intranet_emaily.max_velikost_zpravy() or _MAX_ZPRAVA
+    # base64 nafoukne přílohu o třetinu, + rezerva na text a hlavičky
+    if len(bajty) * 4 // 3 + 100_000 > limit:
+        mb = f'{len(bajty) / 1024 / 1024:.1f}'.replace('.', ',')
+        navic = (f' Data mají {mb} MB, což je víc, než pošta pustí, proto je neposíláme '
+                 'v příloze — stáhněte si je v portálu tlačítkem Export.')
+        return (_rozesli(typ, obdobi, prijemci, navic),
+                f'ZIP má {mb} MB, přes limit pošty — e-maily odešly bez přílohy.')
+    return (_rozesli(typ, obdobi, prijemci,
+                     ' V příloze je posíláme kompletní, za všechny nákupčí.', (nazev, bajty)), '')
+
+
+def _zvonek_button(typ: str, user_id, user_name: str, obdobi_list: list, vychozi,
+                   je_admin: bool):
+    """Malý zvoneček (notifikace + e-mail nákupčím) a vedle „Rozeslat vše"
+    (totéž správcům monitoru, navíc ZIP celého období). `vychozi()` = období
+    zvolené právě v gridu. E-mailové adresy příjemců vidí jen správce."""
+    spec = MONITORY[typ]
+
+    async def _dialog(druh, nadpis, popis, prazdno, nacti, akce, ikona):
+        """Období, seznam příjemců, Rozeslat. `akce(typ, období, příjemci)` běží
+        ve vlákně a vrací (nedoručených e-mailů, poznámka), None = bez dat."""
+        if not obdobi_list:
+            ui.notify('Zatím nejsou nahraná žádná data.', type='warning')
+            return
+        vsichni = await asyncio.to_thread(nacti, typ, user_id)
+        rozeslano = await asyncio.to_thread(_rozeslano, typ, druh)
+        prijemci = []      # pro zvolené období; plní _obnov
+        bezi = [False]     # pojistka proti dvojkliku na Rozeslat
+        with ui.dialog() as dlg, ui.card().classes('p-6 rounded-2xl gap-3'):
+            ui.label(f'{nadpis} – Monitor {spec["nazev"]}') \
+                .classes('text-xl font-bold text-gray-800')
+            ui.label(popis).classes('text-sm text-gray-600')
+            obd = vychozi()
+            sel = ui.select(obdobi_list, value=obd if obd in obdobi_list else obdobi_list[0],
+                            label='Období') \
+                .props('outlined dense options-dense').classes('w-72')
+            with ui.row().classes('items-center gap-1 text-orange-700') as varovani:
+                ui.icon('warning', size='1.2rem')
+                varovani_txt = ui.label().classes('text-sm font-bold')
+            seznam = ui.column().classes('gap-1')
+
+            async def _obnov():
+                obdobi = sel.value
+                r = rozeslano.get(obdobi)
+                varovani.set_visibility(bool(r))
+                if r:
+                    kdy = r[0].strftime('%d.%m.%Y %H:%M') if r[0] else '?'
+                    varovani_txt.set_text(f'Toto období už bylo rozesláno {kdy} ({r[1]}).')
+                btn.set_enabled(False)
+                seznam.clear()
+                with seznam:
+                    ui.label('Načítám příjemce…').classes('text-sm text-gray-500')
+                if druh == 'nakupci':
+                    # jen nákupčí, kteří v období mají vlastní řádky
+                    kody = await asyncio.to_thread(_kody_obdobi, typ, obdobi)
+                    if sel.value != obdobi:   # mezitím přepnuto — doběhne novější _obnov
+                        return
+                    prijemci[:] = [p for p in vsichni if {_sort_kod(k) for k in p[3]} & kody]
+                else:
+                    prijemci[:] = vsichni
+                seznam.clear()
+                with seznam:
+                    if prijemci:
+                        ui.label(f'Příjemci ({len(prijemci)}):') \
+                            .classes('text-sm font-bold text-gray-700')
+                        with ui.column().classes('gap-0 max-h-60 overflow-auto'):
+                            for _, jmeno, email, kody_p in prijemci:
+                                with ui.row().classes('items-baseline gap-2 no-wrap'):
+                                    if druh == 'nakupci':
+                                        ui.label(', '.join(kody_p).upper()) \
+                                            .classes('text-sm font-bold text-primary min-w-[3rem]')
+                                    ui.label(f'{jmeno} <{email}>' if je_admin else jmeno) \
+                                        .classes('text-sm text-gray-700')
+                    else:
+                        ui.label(prazdno if not vsichni else
+                                 'Za toto období nemá vlastní řádky žádný nákupčí '
+                                 's přístupem k monitoru.').classes('text-sm text-red-600')
+                btn.set_enabled(bool(prijemci))
+
+            async def _rozesli_klik():
+                if bezi[0] or not prijemci:
+                    return
+                bezi[0] = True
+                obdobi, komu = sel.value, list(prijemci)
+                dlg.close()
+                kol_dlg, _, _ = prekryv_kolecko('Rozesílám…', procenta=False)
+                kol_dlg.open()
+                try:
+                    vysl = await asyncio.to_thread(akce, typ, obdobi, komu)
+                except Exception as e:
+                    ui.notify(f'Rozeslání selhalo: {e}', type='negative', timeout=8000)
+                    return
+                finally:
+                    kol_dlg.close()
+                if vysl is None:
+                    ui.notify('Za zvolené období nejsou žádná data.', type='warning')
+                    return
+                chyb, poznamka = vysl
+                # Rozesláno = aspoň jeden e-mail došel; jinak by varování lhalo.
+                if chyb < len(komu):
+                    await asyncio.to_thread(_zapis_rozeslani, typ, druh, obdobi,
+                                            len(komu) - chyb, user_name)
+                intranet_logger.log_activity(
+                    user_name, 'Monitor',
+                    f'{nadpis} {spec["nazev"]} – {obdobi}: {len(komu)} příjemců, '
+                    f'{chyb} e-mailů selhalo' + (f' ({poznamka})' if poznamka else ''))
+                zprava = f'Rozesláno {len(komu)} příjemcům.'
+                if chyb:
+                    zprava = (f'Rozesláno {len(komu)} příjemcům, {chyb} z nich se nepodařilo '
+                              'poslat e-mail (důvod je v logu e-mailů).')
+                    if chyb == len(komu):
+                        zprava += ' Období se proto nezapsalo jako rozeslané.'
+                if poznamka:
+                    zprava += ' ' + poznamka
+                problem = bool(chyb or poznamka)
+                ui.notify(zprava, type='warning' if problem else 'positive', position='top',
+                          timeout=10000 if problem else 5000)
+
+            with ui.row().classes('w-full justify-end gap-2'):
+                ui.button('Zrušit', on_click=dlg.close).props('flat no-caps color=grey-7')
+                btn = ui.button('Rozeslat', icon=ikona, on_click=_rozesli_klik) \
+                    .props('unelevated no-caps color=primary')
+            sel.on_value_change(lambda _: _obnov())
+        dlg.open()
+        await _obnov()
+
+    ui.button(icon='notifications', on_click=lambda: _dialog(
+        'nakupci', 'Rozeslat oznámení',
+        'Nákupčí, kteří mají v období vlastní řádky a přístup k monitoru, dostanou '
+        'notifikaci a e-mail, že byla nahrána data za období:',
+        'Žádný nákupčí kromě vás nemá přístup k monitoru.',
+        _nakupci_monitoru, lambda t, o, p: (_rozesli(t, o, p), ''), 'notifications')) \
+        .props('flat round dense color=grey-7') \
+        .tooltip('Rozeslat nákupčím oznámení (notifikace + e-mail), že byla nahrána data.')
+
+    ui.button('Rozeslat vše', icon='forward_to_inbox', on_click=lambda: _dialog(
+        'spravci', 'Rozeslat vše',
+        'Správci monitoru dostanou notifikaci a e-mail se ZIPem všech dat za období '
+        '(bez rozdělení na nákupčí):',
+        f'Nikdo kromě vás nemá právo „Správce – {spec["nazev"]}".',
+        _spravci_monitoru, _rozesli_vse, 'forward_to_inbox')) \
+        .props('flat dense no-caps color=grey-7') \
+        .tooltip('Pošle e-mailem ZIP se všemi daty za období správcům monitoru.')
+
+
 # ============================================================
 # ==                ARCHIV BEZ OP — ZÁLOŽKA                 ==
 # ============================================================
 
 def _vykresli_bez_op(sady_imp: list, sady_exp: list, user_name: str, povolene):
-    """Záložka „bez OP" u Kupi a Makra: jeden společný import (Makro × Promo
-    pozná sám podle souboru), export po sadách — víc sad → podzáložky.
+    """Záložka „bez OP" u Kupi a Makra (u iTesco celá stránka): jeden společný
+    import (Makro × Promo pozná sám podle souboru), export po sadách — víc sad → podzáložky.
     `povolene` = sortimenty nákupčího, export pak nese jen jeho řádky; None = správce."""
     obnov = {}    # sada → znovunačtení importovaných měsíců v jejím exportu
     if sady_imp:
@@ -2286,7 +2977,7 @@ def _archiv_export_karta(sada: str, user_name: str, povolene=None):
             inp_do = ui.input('Do', value=dnes.isoformat()) \
                 .props('type=date outlined dense').classes('flex-1')
 
-        async def _exportuj():
+        async def _exportuj(po_nakupcich: bool = False):
             od, do = (inp_od.value or '').strip(), (inp_do.value or '').strip()
             if not od or not do or od > do:
                 ui.notify('Zadejte platné období (Od ≤ Do).', type='warning')
@@ -2295,19 +2986,27 @@ def _archiv_export_karta(sada: str, user_name: str, povolene=None):
             kol_dlg.open()
             try:
                 data, pocet, err = await asyncio.to_thread(
-                    _archiv_export_sync, sada, od, do, povolene)
+                    _archiv_export_sync, sada, od, do, povolene, po_nakupcich)
             finally:
                 kol_dlg.close()
             if err:
                 ui.notify(err, type='negative', timeout=8000)
                 return
+            zaklad = f'{ARCHIVY[sada].get("soubor", ARCHIVY[sada]["nazev"] + "_bez_OP")}_{od}_{do}'
             intranet_sankce._stahni_pres_http(
-                data, f'{ARCHIVY[sada]["nazev"]}_bez_OP_{od}_{do}.xlsx')
+                data, f'{zaklad}_po_nakupcich.zip' if po_nakupcich else f'{zaklad}.xlsx')
             intranet_logger.log_activity(
                 user_name, 'Monitor',
-                f'Export bez OP – {ARCHIVY[sada]["nazev"]} {od}–{do}: {pocet} řádků')
+                f'Export {"dat po nákupčích " if po_nakupcich else ""}bez OP – '
+                f'{ARCHIVY[sada]["nazev"]} {od}–{do}: {pocet} řádků')
 
-        ui.button('Exportovat .xlsx', icon='download', on_click=_exportuj) \
-            .props('color=secondary outline no-caps')
+        with ui.row().classes('items-center gap-2'):
+            ui.button('Exportovat .xlsx', icon='download', on_click=lambda: _exportuj()) \
+                .props('color=secondary outline no-caps')
+            if _archiv_sort_idx(sada) is not None:
+                ui.button('Export dat', icon='folder_zip', on_click=lambda: _exportuj(True)) \
+                    .props('color=secondary outline no-caps') \
+                    .tooltip('Stáhne ZIP: pro každého nákupčího (kód sortimentu) zvlášť .xlsx '
+                             'za zvolené období.')
 
     return _nacti_mesice
