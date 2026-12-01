@@ -670,13 +670,26 @@ def _xlsx_hodnota(v, typ):
 def _xlsx_bytes(cols: list, rows: list, total: dict = None, sheet: str = 'Data') -> bytes:
     """Postaví sešit: zmrazená hlavička s autofiltrem, data, součtový řádek.
     `cols` = [(nadpis, field, typ, šířka)], `total` = dict se součty (nebo None)."""
+    return _xlsx_bytes_listy([(sheet, cols, rows, total)])
+
+
+def _xlsx_bytes_listy(listy: list) -> bytes:
+    """Jako `_xlsx_bytes`, jen víc listů: listy = [(název, cols, rows, total)]."""
     from openpyxl import Workbook
-    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
-    from openpyxl.utils import get_column_letter
 
     wb = Workbook()
-    ws = wb.active
-    ws.title = (sheet or 'Data')[:31]
+    wb.remove(wb.active)
+    for sheet, cols, rows, total in listy:
+        _xlsx_list(wb.create_sheet((sheet or 'Data')[:31]), cols, rows, total)
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def _xlsx_list(ws, cols: list, rows: list, total: dict = None):
+    """Naplní jeden list sešitu (viz `_xlsx_bytes`)."""
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
 
     hlav_font = Font(bold=True, color='FFFFFF', size=11)
     hlav_fill = PatternFill('solid', fgColor='334155')
@@ -715,10 +728,6 @@ def _xlsx_bytes(cols: list, rows: list, total: dict = None, sheet: str = 'Data')
             c = ws.cell(row=tr, column=ci, value=hod)
             c.number_format = _xlsx_format(typ, hod)
             c.font, c.border = tucne, linka
-
-    buf = io.BytesIO()
-    wb.save(buf)
-    return buf.getvalue()
 
 
 async def _export_xlsx(cols: list, rows: list, total, zaklad: str, sheet: str = 'Data'):

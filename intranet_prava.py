@@ -150,6 +150,10 @@ ZAKLADNI_PRAVA = {
     'monitor_tamda_zadatel': {'kategorie': 'Modul Monitor', 'podskupina': 'TAMDA', 'nazev': 'Vyjádření - TAMDA', 'popis': 'Vše co čtenář + píše vyjádření k řádkům monitoru TAMDA.', 'ikona': 'edit_note'},
     'monitor_tamda_admin':   {'kategorie': 'Modul Monitor', 'podskupina': 'TAMDA', 'nazev': 'Správce - TAMDA', 'popis': 'Vše co Vyjádření + nahrává sestavu TAMDA a smí mazat data (nevratné, včetně vyjádření).', 'ikona': 'local_police'},
     'monitor_tamda_vkladatel': {'kategorie': 'Modul Monitor', 'podskupina': 'TAMDA', 'nazev': 'Vkladatel dat - TAMDA', 'popis': 'Smí POUZE nahrát sestavu TAMDA. NEVIDÍ žádná data — nefiltruje, neexportuje, nepíše vyjádření a nemaže.', 'ikona': 'upload_file'},
+    # iTesco je jen archiv (import + export za období) — vyjádření ani mazání nemá.
+    'monitor_itesco_ctenar':  {'kategorie': 'Modul Monitor', 'podskupina': 'iTesco', 'nazev': 'Čtenář - iTesco', 'popis': 'Exportuje archiv iTesco za zvolené období. NEsmí nahrávat data.', 'ikona': 'visibility'},
+    'monitor_itesco_admin':   {'kategorie': 'Modul Monitor', 'podskupina': 'iTesco', 'nazev': 'Správce - iTesco', 'popis': 'Nahrává soubory iTesco do archivu a exportuje je za zvolené období.', 'ikona': 'local_police'},
+    'monitor_itesco_vkladatel': {'kategorie': 'Modul Monitor', 'podskupina': 'iTesco', 'nazev': 'Vkladatel dat - iTesco', 'popis': 'Smí POUZE nahrát soubor iTesco. NEVIDÍ žádná data — neexportuje.', 'ikona': 'upload_file'},
 
     # -- Modul Zalistovací komise - listy Sumarizace / Změna K2 / Delist, zápis jen do zelených sloupců --
     'zalistovaci_offnakup':   {'kategorie': 'Modul Zalistovací komise', 'podskupina': 'Role komise', 'nazev': 'Komise – OffNákup', 'popis': 'Vidí list „Sumarizace“ a zapisuje do zeleného sloupce F (ID listing). Může filtrovat a exportovat.', 'ikona': 'edit_note'},
