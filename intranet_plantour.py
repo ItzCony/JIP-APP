@@ -276,13 +276,13 @@ def _nacti_oz(hlavicka, radky, dny, fond) -> list:
         o['p_zak'] = _podil(o['h_zak'], fond)
         o['p_kanc'] = _podil(o['h_kanc'] + o['h_tel'], fond)
         o['p_roz'] = _podil(o['h_roz'], fond)
-        o['p_prej'] = _podil(o['h_hruby'] - o['h_zak'], fond)
+        o['h_prej'] = o['h_hruby'] - o['h_zak']
+        o['p_prej'] = _podil(o['h_prej'], fond)
         o['p_jine'] = _podil(o['h_jine'], fond)
         o['p_nevyk'] = max(0.0, 1 - _podil(o['h_hruby'] + o['h_kanc'] + o['h_tel'] + o['h_roz']
                                            + o['h_jine'], fond))
         o['p_mim'] = _podil(o['nav_mim'], o['nav'])
         o['pokryti'] = _podil(o['zak_nav'], o['zak'])
-        o['frekv'] = _podil(o['nav_plan'], o['zak_nav'])
         o['delka'] = _podil(o['h_zak'] * 60, o['nav'])
         if o['aktivni']:
             prekroceni = list(_prekroceni(o))
@@ -317,8 +317,7 @@ def _souhrn(nazev, seznam, dny, fond) -> dict:
              p_jine=_podil(a['h_jine'], f),
              p_nevyk=max(0.0, 1 - _podil(a['h_hruby'] + a['h_kanc'] + a['h_tel'] + a['h_roz']
                                          + a['h_jine'], f)) if akt else 0.0,
-             p_mim=_podil(a['nav_mim'], a['nav']), frekv=_podil(a['nav_plan'], a['zak_nav']),
-             delka=_podil(a['h_zak'] * 60, a['nav']))
+             p_mim=_podil(a['nav_mim'], a['nav']), delka=_podil(a['h_zak'] * 60, a['nav']))
     return a
 
 
@@ -389,17 +388,16 @@ DETAIL = [
     ('nav', 'Naplánované návštěvy celkem', 'int'), ('nav_mim', 'z toho mimořádné', 'int'),
     ('p_mim', 'Podíl mimořádných', 'pct0'), ('nav_den', 'Návštěv / den', 'd1'),
     ('zak_nav', 'Navštívení zákazníci', 'int'), ('zak', 'Přidělení zákazníci', 'int'),
-    ('pokryti', 'Pokrytí portfolia', 'pct0'), ('frekv', 'Návštěv na 1 zákazníka', 'd1'),
-    ('h_zak', 'Čas u zákazníka (h:mm)', 'hm'), ('delka', 'Ø délka návštěvy (min)', 'd0'),
+    ('pokryti', 'Pokrytí portfolia', 'pct0'), ('h_zak', 'Čas u zákazníka (h:mm)', 'hm'), ('delka', 'Ø délka návštěvy (min)', 'd0'),
     ('p_zak', '% doby u zákazníka', 'pct1'), ('h_kanc', 'Kancelář (h:mm)', 'hm'),
     ('h_tel', 'Tel. objednávky (h:mm)', 'hm'), ('p_kanc', '% doby kancelář + tel.', 'pct1'),
     ('h_roz', 'Rozvoz (h:mm)', 'hm'), ('p_roz', '% doby rozvoz', 'pct1'),
-    ('p_prej', '% doby přejezdy', 'pct1'),
+    ('h_prej', 'Přejezdy (h:mm)', 'hm'), ('p_prej', '% doby přejezdy', 'pct1'),
     ('p_jine', '% doby dovolená, nemoc, náhr. aktivita', 'pct1'),
     ('p_nevyk', '% doby NEVYKÁZÁNO', 'pct1'), ('hodnoceni', 'Hodnocení', 't'),
 ]
 # sloupec zůstane prázdný, když je hodnota v klíči nulová (jako v makru)
-_PRAZDNE_BEZ = {'p_mim': 'nav', 'zak': 'zak', 'pokryti': 'zak', 'frekv': 'zak_nav',
+_PRAZDNE_BEZ = {'p_mim': 'nav', 'zak': 'zak', 'pokryti': 'zak',
                 'delka': 'nav', 'p_nevyk': 'aktivni'}
 
 # (klíč, název, barva) — graf i tabulka struktury pracovní doby
@@ -646,8 +644,25 @@ _STYLY = {k: f'background:#{p};color:#{f}' + (';font-weight:bold' if k.endswith(
           for k, (p, f) in _BARVY.items()}
 
 
-def _tabulka(sloupce, zaznamy, hodnoty=hodnota, barvy=lambda o: {}, hledat=False, stranka=0):
-    """Tabulka jen ke čtení; barvy(o) = {sloupec: barva} se promítne do buněk."""
+# Detail OZ a Data: stránka se nenatahuje přes okno — obaly intranetu mezi q-page a tabulkou
+# (obal p-8, taby, kontejner) se stanou flex sloupci a tabulka dostane zbytek výšky okna
+# (q-page má min-height = okno − hlavička, počítá Quasar). Roluje se jen uvnitř tabulky
+# (q-table__middle), takže nadpis, výběr měsíce i hlavička tabulky zůstávají nahoře.
+# Stejný princip jako Datové úložiště; :has() platí jen při otevřené sekci s tabulkou.
+_CSS = '''
+.q-page:has(.pt-plocha) { display: flex; flex-direction: column; height: 0; }
+.q-page :has(.pt-plocha) { display: flex; flex-direction: column; flex: 1 1 0; min-height: 0; }
+.pt-plocha { flex: 1 1 0; min-height: 320px; }
+.pt-plocha .q-table__middle { min-height: 0; }
+.pt-plocha thead th { position: sticky; top: 0; z-index: 2; background: #fff; }
+'''
+
+
+def _tabulka(sloupce, zaznamy, hodnoty=hodnota, barvy=lambda o: {}, hledat=False, stranka=0,
+             plocha=False):
+    """Tabulka jen ke čtení; barvy(o) = {sloupec: barva} se promítne do buněk.
+    plocha=True: tabulka vyplní zbytek okna a roluje uvnitř — vršek stránky i hlavička
+    tabulky zůstávají vidět (viz _CSS)."""
     radky = []
     for i, o in enumerate(zaznamy):
         b = barvy(o)
@@ -662,7 +677,7 @@ def _tabulka(sloupce, zaznamy, hodnoty=hodnota, barvy=lambda o: {}, hledat=False
          'style': 'min-width: 260px' if k == 'hodnoceni' else 'white-space: nowrap',
          **({':format': _JS_FORMATY[f]} if f in _JS_FORMATY else {})}
         for k, p, f in sloupce], rows=radky, row_key='_id', pagination=stranka) \
-        .classes('w-full').props('flat bordered dense wrap-cells')
+        .classes('w-full' + (' pt-plocha' if plocha else '')).props('flat bordered dense wrap-cells')
     if not stranka:
         t.props('hide-pagination')
     t.add_slot('body-cell', '<q-td :props="props" :style="props.row._styl[props.col.name]">'
@@ -723,13 +738,13 @@ def _vykresli_detail(data, radky):
     ui.label(f"Detail obchodních zástupců – {nazev_obdobi(data['obdobi'])}") \
         .classes('text-xl font-bold text-gray-800')
     ui.label(popis_detailu(v)).classes('text-xs text-gray-500 mb-2')
-    _tabulka(DETAIL, detail(v), barvy=lambda o: o['barvy'], hledat=True, stranka=50)
+    _tabulka(DETAIL, detail(v), barvy=lambda o: o['barvy'], hledat=True, stranka=50, plocha=True)
 
 
 def _vykresli_data(data, radky):
     sloupce = [(f'c{i}', h or f'Sloupec {i + 1}', 't') for i, h in enumerate(data['hlavicka'])]
     _tabulka(sloupce, radky, hodnoty=lambda r, k: (r[int(k[1:])] if int(k[1:]) < len(r) else None),
-             hledat=True, stranka=50)
+             hledat=True, stranka=50, plocha=True)
 
 
 def _sekce_mesic(user_id, user_name, prava, vykresli):
@@ -837,6 +852,7 @@ def vykresli_plantour(user_id: int, user_name: str, vsechna_prava: list):
         return
 
     inicializace_db()
+    ui.add_css(_CSS)
     stav_klic = f'plantour_dlazdice_{user_id}'
     sekce = {
         'report': lambda: _sekce_mesic(user_id, user_name, vsechna_prava, _vykresli_report),
