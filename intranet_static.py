@@ -23,6 +23,18 @@ import intranet_data
 _ZAREGISTROVANE: set[str] = set()
 
 
+def verze_url(soubor: str) -> str:
+    """URL veřejného souboru z `_STATIC_WHITELIST` s verzí podle data změny.
+
+    /static/* má Cache-Control max-age=3600, takže prohlížeč by po výměně
+    souboru (logo…) dál ukazoval starou kopii. Nová verze = nová URL = nové stažení.
+    """
+    try:
+        return f'/static/{soubor}?v={int(os.path.getmtime(soubor))}'
+    except OSError:
+        return f'/static/{soubor}'
+
+
 def je_prihlasen() -> bool:
     """True, pokud request patří přihlášené relaci.
 
