@@ -22,7 +22,7 @@ import threading
 import time
 import unicodedata
 
-from nicegui import ui, app
+from nicegui import ui, app, background_tasks
 
 import intranet_data
 import intranet_logger
@@ -35,7 +35,8 @@ from intranet_ui_utils import prekryv_kolecko
 
 # Import běží paralelně. Kolidují jen dvě místa a ta se hlídají zvlášť:
 #   1) partice (asm, rok, mesic) — dva importy téhož ASM by si rozbily DELETE+INSERT
-#      → _zamek_asm(), jedno ASM naráz. Různá ASM sahají na disjunktní řádky.
+#      → _zamek_asm(), jedno ASM naráz. Různá ASM sahají na disjunktní řádky,
+#      ale jen v READ COMMITTED (bez gap locků) — viz importuj_soubor.
 #   2) dimenze (produkt, zákazník, dealer) — sdílené klíče napříč ASM, souběžné
 #      ON DUPLICATE KEY UPDATE = deadlock → _DIMENZE_ZAMEK, zápis i commit uvnitř.
 _IMPORT_SOUBEZNE = 3   # každý běh drží XLSX v paměti a jedno DB spojení
@@ -57,6 +58,8 @@ _DB_INIT_HOTOVO = False
 # Sloupce zdrojového xlsx. Párujeme podle NÁZVU v hlavičce, ne podle pozice —
 # export mezi verzemi mění pořadí i psaní ("K. jméno" → "K jméno",
 # "Produkt - kód" → "Produkt - Kód") a nový sloupec "K ulice" přibyl doprostřed.
+# Od 2026M10 přibyly "Drobný prodej" a "Nadřazená skupina A - název" — jen se
+# ukládají (lupa_obrat.drobny, lupa_produkt.skupina_a), UI je zatím nečte.
 _SLOUPCE = {
     'asm':                'asm',
     'dealer':             'dealer',
@@ -71,6 +74,8 @@ _SLOUPCE = {
     'produkt kod':        'kod',
     'produkt nazev':      'nazev',
     'dodavatel popis':    'dodavatel',
+    'drobny prodej':      'drobny',
+    'nadrazena skupina a nazev': 'skupina_a',
     'obrat v mj':         'obrat_mj',
     'obrat v kc bez dph': 'obrat_kc',
 }
@@ -180,6 +185,7 @@ def inicializace_db():
                 mesic    TINYINT NOT NULL,
                 obrat_mj DOUBLE DEFAULT 0,
                 obrat_kc DOUBLE DEFAULT 0,
+                drobny   TINYINT DEFAULT NULL,
                 INDEX idx_asm_obd (asm, rok, mesic),
                 INDEX idx_ico_obd (ico, rok, mesic),
                 INDEX idx_dealer (dealer, rok, mesic),
@@ -218,9 +224,21 @@ def inicializace_db():
                 kod       VARCHAR(40) PRIMARY KEY,
                 nazev     VARCHAR(255),
                 dodavatel VARCHAR(255),
+                skupina_a VARCHAR(255) DEFAULT NULL,
                 INDEX idx_dod (dodavatel)
             ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci ENGINE=InnoDB
         """)
+        # Migrace: sloupce z exportu od 2026M10. NULL = řádek/produkt přišel
+        # ze staršího exportu a hodnotu neznáme (ne „Ne“). Přidání na konec
+        # tabulky zvládne MySQL 8 / MariaDB 10.3+ okamžitě i nad miliony řádků.
+        for tabulka, sloupec, definice in (
+                ('lupa_obrat', 'drobny', 'TINYINT DEFAULT NULL'),
+                ('lupa_produkt', 'skupina_a', 'VARCHAR(255) DEFAULT NULL')):
+            cur.execute("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE "
+                        "TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND COLUMN_NAME=%s",
+                        (tabulka, sloupec))
+            if not cur.fetchone()[0]:
+                cur.execute(f'ALTER TABLE {tabulka} ADD COLUMN {sloupec} {definice}')
         # Katalog karet zboží (samostatný import .xlsb). Vlastní tabulka, ne
         # sloupec v lupa_produkt: katalog má ~123 tis. karet proti ~18 tis.
         # prodaných produktů a plnit jím dimenzi by rozbilo volby dodavatelů.
@@ -637,6 +655,9 @@ def importuj_soubor(raw_bytes, nazev_souboru, stav=None):
     cur = None
     try:
         cur = conn.cursor()
+        # Jen pro následující transakci (DELETE+INSERT obratů). V REPEATABLE READ
+        # DELETE zamyká i mezeru v idx_asm_obd → dvě nová ASM v téže mezeře = deadlock 1213.
+        cur.execute('SET TRANSACTION ISOLATION LEVEL READ COMMITTED')
         mapa = None
         stav['faze'] = 'načítám řádky'
         for i, radek in enumerate(_radky_xlsx(raw_bytes, stav), 1):
@@ -665,6 +686,7 @@ def importuj_soubor(raw_bytes, nazev_souboru, stav=None):
             asm = klic
             kod = str(bunka('kod') or '').strip()
             dealer = str(bunka('dealer') or '').strip()
+            drobny = _ano_ne(bunka('drobny')) if 'drobny' in mapa else None
 
             partice = (asm, rok, mesic)
             if partice not in smazane_partice:
@@ -674,17 +696,20 @@ def importuj_soubor(raw_bytes, nazev_souboru, stav=None):
                 smazane_partice.add(partice)
 
             zakaznici.setdefault(ico, (
-                str(bunka('jmeno') or '')[:255], str(bunka('k_jmeno') or '')[:255],
+                # drobný prodej má v Jméno „Drobný daňový doklad“, název je v K jméno
+                str(bunka('k_jmeno' if drobny else 'jmeno') or '')[:255],
+                str(bunka('k_jmeno') or '')[:255],
                 str(bunka('k_ulice') or '')[:255], str(bunka('k_mesto') or '')[:255], asm,
                 _ano_ne(bunka('site'))))
             if kod:
                 produkty.setdefault(kod, (str(bunka('nazev') or '')[:255],
-                                          str(bunka('dodavatel') or '')[:255]))
+                                          str(bunka('dodavatel') or '')[:255],
+                                          str(bunka('skupina_a') or '').strip()[:255] or None))
             if dealer:
                 dealeri.setdefault(dealer, (str(bunka('dealer_jmeno') or '')[:255], asm))
 
             davka.append((asm, dealer[:40], ico[:40], kod[:40], rok, mesic,
-                          _cislo(bunka('obrat_mj')), _cislo(bunka('obrat_kc'))))
+                          _cislo(bunka('obrat_mj')), _cislo(bunka('obrat_kc')), drobny))
             if len(davka) >= _DAVKA:
                 _uloz_davku(cur, davka)
                 vysledek['radku'] += len(davka)
@@ -732,8 +757,9 @@ def importuj_soubor(raw_bytes, nazev_souboru, stav=None):
 
 def _uloz_davku(cur, davka):
     cur.executemany(
-        'INSERT INTO lupa_obrat (asm, dealer, ico, kod, rok, mesic, obrat_mj, obrat_kc) '
-        'VALUES (%s,%s,%s,%s,%s,%s,%s,%s)', davka)
+        'INSERT INTO lupa_obrat '
+        '(asm, dealer, ico, kod, rok, mesic, obrat_mj, obrat_kc, drobny) '
+        'VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)', davka)
 
 
 def _uloz_dimenze(conn, cur, zakaznici, produkty, dealeri, ma_site=True):
@@ -756,9 +782,12 @@ def _uloz_dimenze(conn, cur, zakaznici, produkty, dealeri, ma_site=True):
                 + ('site=VALUES(site)' if ma_site else 'site=site'),
                 [(k[:40],) + v for k, v in sorted(zakaznici.items())])
         if produkty:
+            # skupina_a je NULL, když ji soubor nemá — pak zůstane dřívější.
             cur.executemany(
-                'INSERT INTO lupa_produkt (kod, nazev, dodavatel) VALUES (%s,%s,%s) '
-                'ON DUPLICATE KEY UPDATE nazev=VALUES(nazev), dodavatel=VALUES(dodavatel)',
+                'INSERT INTO lupa_produkt (kod, nazev, dodavatel, skupina_a) '
+                'VALUES (%s,%s,%s,%s) '
+                'ON DUPLICATE KEY UPDATE nazev=VALUES(nazev), dodavatel=VALUES(dodavatel), '
+                'skupina_a=COALESCE(VALUES(skupina_a), skupina_a)',
                 [(k[:40],) + v for k, v in sorted(produkty.items())])
         if dealeri:
             cur.executemany(
@@ -950,8 +979,11 @@ def pristupna_asm(user_id, prava):
 
 def ma_pristup(user_id, prava):
     """Brána modulu. Vkladatel se dovnitř dostane i bez jediného vlastního ASM,
-    nákupčí (Lupou na nákup) i bez jakéhokoli ASM."""
-    if je_extra(prava) or je_vkladatel(prava) or ma_pristup_nakup(prava):
+    nákupčí (Lupou na nákup) i bez jakéhokoli ASM, ASM / vedoucí / top vedení
+    (Export dat zákazníkům) jen s jeho právy."""
+    import intranet_lupa_export
+    if je_extra(prava) or je_vkladatel(prava) or ma_pristup_nakup(prava) \
+            or intranet_lupa_export.ma_pristup(prava):
         return True
     return bool(pristupna_asm(user_id, prava))
 
@@ -1060,6 +1092,10 @@ def _stav_bunka_mesic(rok, mesic, uzavren, editable, user_name, refresh,
                 user_name, 'Lupa',
                 f'Uzavřené období{oblast} {rok}-{m:02d}: '
                 f'{"označeno" if m in akt else "zrušeno"}')
+            if m in akt and prefix == _UZAVRENE_PREFIX:
+                # Zeleně = nahráno → rozeslat exporty zákazníkům, kterým se tím uzavřelo období.
+                import intranet_lupa_export
+                background_tasks.create(intranet_lupa_export.po_uzavreni(rok * 100 + m))
             refresh()
         box.on('click', _toggle)
 
@@ -1170,20 +1206,28 @@ def vykresli_lupa(user_id, user_name, vsechna_prava):
         # Vkladatel chodí do obou sekcí označovat uzavřené měsíce, i bez práv k datům.
         nakup = ma_pristup_nakup(vsechna_prava) or vkladatel
         obchod = bool(moje) or vkladatel or bool(neaktivni_asm(user_id))
+        import intranet_lupa_export
+        export = intranet_lupa_export.ma_pristup(vsechna_prava)
 
         if pohled == 'import' and not vkladatel:
+            pohled = None
+        if pohled == intranet_lupa_export.POHLED and not export:
             pohled = None
         if pohled == NAKUP_POHLED and not nakup:
             pohled = None
         if pohled == OBCHOD_POHLED and not obchod:
             pohled = None
-        if pohled and pohled not in moje \
-                and pohled not in ('import', NAKUP_POHLED, OBCHOD_POHLED):
+        if pohled and pohled not in moje and pohled not in (
+                'import', NAKUP_POHLED, OBCHOD_POHLED, intranet_lupa_export.POHLED):
             pohled = None
 
         if pohled == 'import':
             _zpet_hlavicka('Import dat', obsah, stav_klic)
             _vykresli_import(user_id, user_name, vsechna_prava)
+            return
+        if pohled == intranet_lupa_export.POHLED:
+            _zpet_hlavicka('📤 Export dat zákazníkům', obsah, stav_klic)
+            intranet_lupa_export.vykresli(user_id, user_name, vsechna_prava)
             return
         if pohled == NAKUP_POHLED:
             hlavicka = _zpet_hlavicka('🛒 Lupou na nákup', obsah, stav_klic)
@@ -1205,7 +1249,7 @@ def vykresli_lupa(user_id, user_name, vsechna_prava):
 
         ui.label('🔍 Lupopřípad').classes('text-3xl font-bold text-gray-800 mb-1')
         ui.label('Vyberte oblast.').classes('text-gray-500 mb-4')
-        if not obchod and not nakup:
+        if not obchod and not nakup and not export:
             with ui.column().classes('items-center py-20 gap-3 w-full'):
                 ui.icon('insights', size='5rem', color='grey-3')
                 ui.label('Žádná data').classes('text-xl font-semibold text-gray-400')
@@ -1217,6 +1261,8 @@ def vykresli_lupa(user_id, user_name, vsechna_prava):
                 _dlazdice_obchod(stav_klic, obsah)
             if nakup:
                 _dlazdice_nakup(stav_klic, obsah)
+            if export:
+                _dlazdice_export(stav_klic, obsah)
             if vkladatel:
                 _dlazdice_import(stav_klic, obsah)
 
@@ -3938,10 +3984,10 @@ def _vykresli_import(user_id, user_name, vsechna_prava):
         .props('accept=.xlsx').classes('w-full max-w-2xl')
 
     @ui.refreshable
-    def karta_nakup():
-        _karta_nakup_stav(user_id, user_name, vsechna_prava, karta_nakup)
+    async def karta_nakup():
+        await _karta_nakup_stav(user_id, user_name, vsechna_prava, karta_nakup)
 
-    karta_nakup()
+    background_tasks.create(karta_nakup())
 
     @ui.refreshable
     def karta_nesparovane():
@@ -4322,16 +4368,19 @@ def _nakup_katalog_prav():
 def _nakup_stav_parovani():
     """Souhrn pro kartu v Importu: rozsah dat, poslední import, úspěšnost párování."""
     s = {}
-    r = _dotaz('SELECT COUNT(*) AS radku, MIN(rok*100+mesic) AS od, MAX(rok*100+mesic) AS do_, '
-               'SUM(obrat_kc) AS kc FROM lupa_nakup_obrat', slovnik=True)
+    # NO_JOIN_INDEX → hash join (MySQL 8.0.20+) místo ~2 M vyhledání v PK produktu, ~3× rychleji;
+    # starší MySQL hint ignoruje. shortcut: počítá s MySQL, při přechodu na MariaDB hint smazat.
+    hj = '/*+ NO_JOIN_INDEX(p PRIMARY) */'
+    # Obrat i párování jedním průchodem — LEFT JOIN na PK produktu řádky obratu nenásobí.
+    r = _dotaz(f'SELECT {hj} COUNT(*) AS radku, MIN(o.rok*100+o.mesic) AS od, '
+               'MAX(o.rok*100+o.mesic) AS do_, SUM(o.obrat_kc) AS kc, '
+               'SUM(CASE WHEN p.nak IS NULL THEN o.obrat_kc ELSE 0 END) AS kc_bez_nak, '
+               'SUM(CASE WHEN p.dodavatel IS NULL THEN o.obrat_kc ELSE 0 END) AS kc_bez_dod '
+               + _NAKUP_JOIN, slovnik=True)
     s.update(r[0] if r else {})
     r = _dotaz('SELECT COUNT(*) AS produktu, SUM(nak IS NULL) AS bez_nak, '
                'SUM(dodavatel IS NULL) AS bez_dod, MAX(sparovano) AS sparovano '
                'FROM lupa_nakup_produkt', slovnik=True)
-    s.update(r[0] if r else {})
-    r = _dotaz('SELECT SUM(CASE WHEN p.nak IS NULL THEN o.obrat_kc ELSE 0 END) AS kc_bez_nak, '
-               'SUM(CASE WHEN p.dodavatel IS NULL THEN o.obrat_kc ELSE 0 END) AS kc_bez_dod '
-               + _NAKUP_JOIN, slovnik=True)
     s.update(r[0] if r else {})
     imp = _dotaz('SELECT kdy, uzivatel, soubor, radku FROM lupa_nakup_import '
                  'ORDER BY id DESC LIMIT 1', slovnik=True)
@@ -4341,7 +4390,7 @@ def _nakup_stav_parovani():
         k for (k,) in _dotaz('SELECT DISTINCT nak FROM lupa_nakup_produkt WHERE nak IS NOT NULL')
         if f'{NAKUP_PREFIX}{str(k).lower()}' not in katalog)
     s['nesparovane'] = _dotaz(
-        f'SELECT o.kod, MAX(o.nazev) AS nazev, SUM(o.obrat_kc) AS kc {_NAKUP_JOIN} '
+        f'SELECT {hj} o.kod, MAX(o.nazev) AS nazev, SUM(o.obrat_kc) AS kc {_NAKUP_JOIN} '
         'WHERE p.nak IS NULL GROUP BY o.kod ORDER BY kc DESC LIMIT 10', slovnik=True)
     for k in ('radku', 'produktu', 'bez_nak', 'bez_dod'):
         s[k] = int(s.get(k) or 0)          # SUM(bool) vrací Decimal
@@ -4350,8 +4399,16 @@ def _nakup_stav_parovani():
     return s
 
 
-def _karta_nakup_stav(user_id, user_name, vsechna_prava, refreshable):
-    s = _nakup_stav_parovani()
+async def _karta_nakup_stav(user_id, user_name, vsechna_prava, refreshable):
+    with ui.row().classes('items-center gap-3 py-4') as nacitani:
+        ui.spinner(size='lg').classes('text-emerald-600')
+        ui.label('Načítám stav dat Lupy na nákup…').classes('text-gray-400')
+    # Full scany přes ~2,3 M řádků trvají sekundy; v event loopu by socket.io nestihl
+    # heartbeat (ping_timeout 6 s) a odpojil všechny klienty (connection lost + reload).
+    s = await asyncio.to_thread(_nakup_stav_parovani)
+    if nacitani.is_deleted:   # pohled se mezitím překreslil / opustil
+        return
+    nacitani.delete()
     with ui.card().classes('w-full max-w-2xl mt-4 p-4 bg-emerald-50 border '
                            'border-emerald-200 rounded-xl'):
         if not s['radku']:
@@ -5727,6 +5784,16 @@ def _dlazdice_nakup(stav_klic, refreshable):
         await _prepni_pohled(stav_klic, NAKUP_POHLED, refreshable, 'Načítám Lupou na nákup…')
 
     _dlazdice_sekce('🛒', 'Lupou na nákup', 'border-emerald-200', otevri)
+
+
+def _dlazdice_export(stav_klic, refreshable):
+    import intranet_lupa_export
+
+    async def otevri():
+        await _prepni_pohled(stav_klic, intranet_lupa_export.POHLED, refreshable,
+                             'Načítám export dat zákazníkům…')
+
+    _dlazdice_sekce('📤', 'Export dat zákazníkům', 'border-sky-200', otevri)
 
 
 def _vykresli_nakup(user_id, user_name, vsechna_prava):

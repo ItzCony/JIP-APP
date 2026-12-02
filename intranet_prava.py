@@ -339,6 +339,30 @@ for _k in LUPA_NAKUP_KODY:
 for _v in ZAKLADNI_PRAVA.values():
     if _v.get('kategorie') == 'Modul Lupopřípad':
         _v.setdefault('podskupina', 'Lupou na obchod')
+# Export dat zákazníkům — vlastní práva dlaždice, klíče musí sedět s intranet_lupa_export.
+LUPA_EXPORT_POD = 'Export dat zákazníkům'
+ZAKLADNI_PRAVA.update({
+    'lupa_export_admin': {
+        'kategorie': 'Modul Lupopřípad', 'podskupina': LUPA_EXPORT_POD, 'nazev': 'Správce',
+        'popis': 'Export dat zákazníkům: vidí a upravuje všechny řádky, může je přeřadit '
+                 'jinému ASM a mazat.',
+        'ikona': 'local_police'},
+    'lupa_export_ctenar': {
+        'kategorie': 'Modul Lupopřípad', 'podskupina': LUPA_EXPORT_POD, 'nazev': 'Čtenář (top vedení)',
+        'popis': 'Export dat zákazníkům: vidí všechny řádky všech ASM včetně historie, '
+                 'nic nezadává, neupravuje ani nemaže.',
+        'ikona': 'visibility'},
+    'lupa_export_vedouci': {
+        'kategorie': 'Modul Lupopřípad', 'podskupina': LUPA_EXPORT_POD, 'nazev': 'Vedoucí pobočky',
+        'popis': 'Export dat zákazníkům: čte řádky svých ASM — přímých podřízených a členů '
+                 'oddělení, kterých je hlavním vedoucím.',
+        'ikona': 'supervisor_account'},
+    'lupa_export_asm': {
+        'kategorie': 'Modul Lupopřípad', 'podskupina': LUPA_EXPORT_POD, 'nazev': 'ASM',
+        'popis': 'Export dat zákazníkům: zadává nové exporty, vidí, upravuje, deaktivuje '
+                 'a znovu aktivuje jen své.',
+        'ikona': 'assignment_ind'},
+})
 
 
 def ma_pristup_zalistovaci(prava) -> bool:
