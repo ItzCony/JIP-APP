@@ -309,6 +309,9 @@ def _obrazovka_vynucene_zmeny_hesla(user_id, user_email, user_name):
                 if h1 != h2:
                     chyba_lbl.set_text('Hesla se neshodují.')
                     return
+                if await asyncio.to_thread(intranet_data.je_soucasne_heslo, user_email, h1):
+                    chyba_lbl.set_text('Nové heslo musí být jiné než současné.')
+                    return
                 ok = await asyncio.to_thread(intranet_data.nastav_heslo_a_zrus_priznak, user_id, h1)
                 if not ok:
                     chyba_lbl.set_text('Nepodařilo se změnit heslo. Zkuste to znovu.')
@@ -644,11 +647,18 @@ async def vykresli_kompletni_intranet(client: Client, aktivni_tab='prehled'):
         def kontrola_relace():
             if not client.has_socket_connection:
                 return
-            vynuceno = intranet_session.ma_vynuceno_odhlaseni(user_email)
-            if vynuceno or intranet_session.je_nahrazena(user_email, muj_token):
+            try:
+                if app.storage.user.get('login_token') != muj_token:
+                    # Relaci ukončilo něco jiného (odhlášení v jiné kartě, změna hesla,
+                    # deaktivace) — storage už nemazat, může v něm být nový login.
+                    ui.navigate.to('/')
+                    return
+            except Exception:
+                return
+            if intranet_session.je_nahrazena(user_email, muj_token):
                 try:
                     _odhlas_vycisti_relaci()
-                    app.storage.user['odhlaseni_admin' if vynuceno else 'vykopnut_duplicita'] = True
+                    app.storage.user['vykopnut_duplicita'] = True
                     ui.navigate.to('/')
                 except Exception:
                     pass
@@ -665,8 +675,8 @@ async def vykresli_kompletni_intranet(client: Client, aktivni_tab='prehled'):
         if not client.has_socket_connection:
             return
         if not je_aktivni:
-            # Deaktivovaný / smazaný účet s uloženou relací (např. po restartu
-            # serveru, kdy se vynucené odhlášení v paměti ztratí) → ven.
+            # Deaktivovaný / smazaný účet s uloženou relací (reload z kontrola_prav,
+            # nebo relace uložená přes restart serveru) → ven.
             intranet_session.vynut_odhlaseni(user_email)
             _odhlas_vycisti_relaci()
             app.storage.user['odhlaseni_admin'] = True
@@ -1027,6 +1037,12 @@ async def vykresli_kompletni_intranet(client: Client, aktivni_tab='prehled'):
             except AssertionError:
                 pass
 
+            try:
+                if app.storage.user.pop('odhlaseni_heslo', None):
+                    ui.notify('Byli jste odhlášeni, protože bylo změněno heslo k účtu. Přihlaste se novým heslem.', type='warning', position='top', timeout=8000)
+            except AssertionError:
+                pass
+
             car_img = ui.image('/static/auto_halloween.svg' if halloween_vzhled
                                else '/static/auto_mikulas.svg' if mikulas_vzhled else '/static/auto.svg') \
                 .classes('car-container w-64')
@@ -1038,7 +1054,7 @@ async def vykresli_kompletni_intranet(client: Client, aktivni_tab='prehled'):
                 _zapamatovany_email = ''
 
             with ui.column().classes('login-wrap items-center gap-0 mx-auto'):
-                ui.image('/static/logo.png').classes('login-logo mb-6')
+                ui.image(intranet_static.verze_url('logo.png')).classes('login-logo mb-6')
                 ui.label('Vítejte v Moje JIPka').classes('login-title text-center')
                 ui.label('Přihlaste se firemním účtem, nebo os. číslem').classes('login-sub text-center mt-1 mb-6')
 
@@ -1326,10 +1342,15 @@ async def vykresli_kompletni_intranet(client: Client, aktivni_tab='prehled'):
                                     if h1 != h2:
                                         chyba_lbl.set_text('Hesla se neshodují.')
                                         return
+                                    if await asyncio.to_thread(intranet_data.je_soucasne_heslo, stav['email'], h1):
+                                        chyba_lbl.set_text('Nové heslo musí být jiné než současné.')
+                                        return
                                     ok = await asyncio.to_thread(intranet_data.zmen_heslo_emailem, stav['email'], h1)
                                     if not ok:
                                         chyba_lbl.set_text('Nepodařilo se změnit heslo. Zkuste to znovu.')
                                         return
+                                    # Běžící relaci (třeba zneužitého účtu) ukonči hned, ne až při dalším přihlášení.
+                                    intranet_session.vynut_odhlaseni(stav['email'], 'odhlaseni_heslo')
                                     predmet = 'Heslo bylo změněno'
                                     text = (
                                         f'Dobrý den,\n\n'
@@ -1655,7 +1676,7 @@ async def vykresli_kompletni_intranet(client: Client, aktivni_tab='prehled'):
                         tab_mysql = ui.tab('mysql', label='🗄️  Nastavení portálu').classes('justify-start text-lg text-gray-800')
 
                 with ui.column().classes('w-full px-4 pt-8 pb-6 gap-4 items-center'):
-                    ui.image('/static/jip-logo.png').classes('w-32 opacity-100')
+                    ui.image(intranet_static.verze_url('jip-logo.png')).classes('w-32 opacity-100')
 
             with ui.column().classes('w-full min-h-screen p-2 sm:p-8'):
                 # Veletrh klávesové zkratky — ui.keyboard musí být na úrovni stránky, ne uvnitř tab_panel
@@ -1797,7 +1818,26 @@ async def vykresli_kompletni_intranet(client: Client, aktivni_tab='prehled'):
             # Individuální nastavení může čas změnit, ale nikdy nevypnout (0/None → 10 min).
             osobni_ao = await asyncio.get_running_loop().run_in_executor(None, intranet_data.ziskej_osobni_auto_odhlaseni, user_id) if user_id else None
             minuty_necinnost = int(osobni_ao) if osobni_ao and int(osobni_ao) > 0 else 10
-            ui.run_javascript(f'(function(){{var t={minuty_necinnost*60000};var timer;function r(){{clearTimeout(timer);timer=setTimeout(function(){{window.location.href="/logout";}},t);}}["mousemove","mousedown","keypress","scroll","touchstart","click"].forEach(function(e){{document.addEventListener(e,r,true);}});r();}})()')
+            if muj_token:
+                # Prohlížeč jen hlásí aktivitu (NiceGUI ji škrtí na 1×/30 s), odhlásí server.
+                def _aktivita() -> None:
+                    intranet_session.POSLEDNI_AKTIVITA[muj_token] = time.time()
+                _aktivita()
+                ui.on('aktivita', _aktivita, throttle=30.0)
+                ui.run_javascript('["mousemove","mousedown","keypress","scroll","touchstart","click"].forEach(function(e){document.addEventListener(e,function(){emitEvent("aktivita");},true);});')
+
+                def _hlidej_necinnost() -> None:
+                    if not client.has_socket_connection:
+                        return  # zavřený prohlížeč řeší intranet_session
+                    try:
+                        if app.storage.user.get('login_token') != muj_token:
+                            return  # relace už skončila jinak, na login pošle kontrola_relace
+                        if time.time() - intranet_session.POSLEDNI_AKTIVITA.get(muj_token, 0) > minuty_necinnost * 60:
+                            _odhlas_pro_necinnost(client)
+                            ui.navigate.to('/')
+                    except Exception:
+                        pass
+                ui.timer(30.0, _hlidej_necinnost)
 
             # Celé UI je vykresleno — schovat preloader (pokud byl zobrazen)
             if _je_prihlasen:
@@ -1922,8 +1962,7 @@ async def route_naklady_veletrh(client: Client):
 async def route_server_status(client: Client):
     await vykresli_kompletni_intranet(client, 'server_status')
 
-@ui.page('/logout')
-def route_logout(client: Client):
+def _odhlas_pro_necinnost(client: Client) -> None:
     try:
         user_email = str(app.storage.user.get('user_email', '')).lower()
         user_name = app.storage.user.get('user_name') or 'Neznámý'
@@ -1937,7 +1976,6 @@ def route_logout(client: Client):
         app.storage.user['odhlaseni_necinnost'] = True
     except Exception:
         pass
-    ui.navigate.to('/')
 
 if __name__ in {"__main__", "__mp_main__"}:
     try:

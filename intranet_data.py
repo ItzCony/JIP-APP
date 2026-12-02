@@ -1432,6 +1432,23 @@ def stav_hesla(user_id):
         if cursor: cursor.close()
         if conn: conn.close()
 
+def je_soucasne_heslo(email, heslo) -> bool:
+    """True = nové heslo je stejné jako současné (změna by nic nezměnila)."""
+    conn = get_db_connection()
+    if not conn: return False
+    cursor = None
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT password_hash FROM user WHERE email=%s", (email,))
+        row = cursor.fetchone()
+        return bool(row and row[0] and overit_heslo(heslo, row[0]))
+    except Exception as e:
+        print(f"[je_soucasne_heslo] {e}")
+        return False
+    finally:
+        if cursor: cursor.close()
+        if conn: conn.close()
+
 def nastav_heslo_a_zrus_priznak(user_id, nove_heslo) -> bool:
     """Uloží nové heslo a shodí příznak vynucené změny. Vrátí True/False."""
     conn = get_db_connection()

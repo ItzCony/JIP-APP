@@ -45,12 +45,12 @@ ZIVE_PRIPOJENI: "collections.Counter[str]" = collections.Counter()
 ZIVE_UCTY: dict[str, tuple[str, str]] = {}
 # login_token -> asyncio.Task s odloženým odhlášením
 PENDING_LOGOUTS: dict[str, asyncio.Task] = {}
-# e-maily, kterým admin VYNUTIL odhlášení (drženo dokud se znovu nepřihlásí) —
-# kontrola_relace je při nejbližším tiku odhlásí a přesměruje na login.
-FORCE_LOGOUT_EMAILS: set[str] = set()
 # login_token -> (email, jmeno, lhuta_s): relace, kterou automatické odhlášení
 # nesmí zrušit, i když nemá živé připojení (běžící kvíz, viz intranet_kviz).
 DRZENE_RELACE: dict[str, tuple[str, str, float | None]] = {}
+# login_token -> time.time() poslední aktivity uživatele (myš/klávesnice v kterékoli
+# kartě) — odhlášení po nečinnosti vynucuje server, ne JS v prohlížeči.
+POSLEDNI_AKTIVITA: dict[str, float] = {}
 
 # Kolik sekund po ztrátě POSLEDNÍHO připojení čekáme, než relaci zrušíme.
 # Musí být VÍC než reconnect_timeout v ui.run() (web_main.py: 15 s, strop 30 s),
@@ -71,9 +71,22 @@ ODKLAD_ODHLASENI: dict[str, float] = {}
 ZACHOVAT_PO_ODHLASENI = ('totp_duvera_token', 'login_email', 'oidc_hint')
 
 
-def _vymaz_session_soubor(token: str) -> bool:
-    """Najde NiceGUI session soubor podle login_token a vyprázdní ho
-    (kromě ZACHOVAT_PO_ODHLASENI)."""
+def _vymaz_session_soubor(token: str, **navic) -> bool:
+    """Najde NiceGUI session podle login_token a vyprázdní ji
+    (kromě ZACHOVAT_PO_ODHLASENI; ``navic`` = příznaky pro přihlašovací stránku)."""
+    # NiceGUI čte storage-user soubor jen jednou a dál drží data v paměti (a při
+    # změně jimi soubor přepíše) → mazat musíme v paměti, soubor zapíše NiceGUI sám.
+    # shortcut: privátní app.storage._users, po upgradu NiceGUI ověřit
+    try:
+        for data in list(app.storage._users.values()):
+            if data.get('login_token') == token:
+                zachovat = {k: data[k] for k in ZACHOVAT_PO_ODHLASENI if data.get(k)}
+                data.clear()
+                data.update(zachovat, **navic)
+                return True
+    except Exception:
+        pass
+    # Relace od startu serveru nenačtená (není v paměti) → stačí upravit soubor.
     try:
         for cesta in glob.glob('.nicegui/storage-user-*.json'):
             try:
@@ -81,7 +94,7 @@ def _vymaz_session_soubor(token: str) -> bool:
                     data = json.load(f)
                 if data.get('login_token') == token:
                     intranet_data.zapis_json_atomicky(
-                        cesta, {k: data[k] for k in ZACHOVAT_PO_ODHLASENI if data.get(k)})
+                        cesta, {**{k: data[k] for k in ZACHOVAT_PO_ODHLASENI if data.get(k)}, **navic})
                     return True
             except Exception:
                 pass
@@ -95,9 +108,6 @@ def zaznamenej_prihlaseni_token(email: str, token: str) -> None:
     (jakákoli starší relace bude odhlášena přes ``kontrola_relace``)."""
     if email and token:
         GLOBAL_ACTIVE_SESSIONS[email] = token
-        # Nové přihlášení ruší případné admin-vynucené odhlášení, jinak by se
-        # uživatel odhlásil hned po opětovném přihlášení.
-        FORCE_LOGOUT_EMAILS.discard(email.lower())
 
 
 def zahaj_relaci(id_u, email: str, jmeno: str) -> str:
@@ -126,27 +136,21 @@ def zaznamenej_klienta(email: str, jmeno: str, ip: str, device: str) -> None:
     intranet_logger.log_activity(jmeno, "Přihlášení", f"Úspěšné přihlášení (E-mail: {email})", ip=ip, device=device)
 
 
-def vynut_odhlaseni(email: str) -> None:
-    """Admin VYNUTÍ odhlášení uživatele. Jeho živá relace se při nejbližší
-    ``kontrola_relace`` (~30 s) sama vyčistí a přesměruje na login. Navíc hned
-    vyprázdníme session soubor a evidenci, aby byl odhlášen i po zavření a
-    opětovném otevření prohlížeče."""
+def vynut_odhlaseni(email: str, priznak: str = 'odhlaseni_admin') -> None:
+    """Při deaktivaci / smazání účtu / změně hesla: hned vyprázdní jeho relaci
+    a evidenci, aby neplatila ani mimo stránku (statické soubory, úložiště).
+    Otevřenou stránku pošle na login ``kontrola_relace``; ``priznak`` určí hlášku."""
     if not email:
         return
     email = email.lower()
-    FORCE_LOGOUT_EMAILS.add(email)
     token = GLOBAL_ACTIVE_SESSIONS.pop(email, None)
     if token:
-        _vymaz_session_soubor(token)
+        _vymaz_session_soubor(token, **{priznak: True})
         ZIVE_PRIPOJENI.pop(token, None)
+        POSLEDNI_AKTIVITA.pop(token, None)
         t = PENDING_LOGOUTS.pop(token, None)
         if t:
             t.cancel()
-
-
-def ma_vynuceno_odhlaseni(email: str) -> bool:
-    """True = tomuto e-mailu admin vynutil odhlášení (dokud se znovu nepřihlásí)."""
-    return bool(email) and email.lower() in FORCE_LOGOUT_EMAILS
 
 
 def je_nahrazena(email: str, token: str) -> bool:
@@ -228,6 +232,7 @@ def _naplanuj_odhlaseni(token: str, email: str, jmeno: str,
             if ZIVE_PRIPOJENI.get(token, 0) > 0 or token in DRZENE_RELACE:
                 return                       # živé připojení / běžící kvíz → nech být
             ZIVE_PRIPOJENI.pop(token, None)
+            POSLEDNI_AKTIVITA.pop(token, None)
             smazano = _vymaz_session_soubor(token)   # uklidí jen tenhle token
             # Side-efekty (single-session evidence, log) jen pokud je
             # tahle relace pořád ta platná — ať nepřepíšeme novější login.
@@ -268,11 +273,12 @@ def uvolni_relaci(token: str | None) -> None:
 
 
 def odhlas_rucne(email: str, token: str) -> None:
-    """Úklid evidence při explicitním odhlášení (tlačítko / ``/logout``)."""
+    """Úklid evidence při explicitním odhlášení (tlačítko / nečinnost)."""
     if email and GLOBAL_ACTIVE_SESSIONS.get(email) == token:
         GLOBAL_ACTIVE_SESSIONS.pop(email, None)
     if token:
         ZIVE_PRIPOJENI.pop(token, None)
+        POSLEDNI_AKTIVITA.pop(token, None)
         t = PENDING_LOGOUTS.pop(token, None)
         if t:
             t.cancel()

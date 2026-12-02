@@ -206,6 +206,10 @@ if __name__ == "__main__":
 
     logging.getLogger('uvicorn.error').addFilter(_TichyKonecFiltr())
 
+    # NiceGUI odkazuje favicon jako /favicon.ico bez verze → po výměně souboru by prohlížeč
+    # držel starou. Pozdější <link rel="icon"> má přednost; verze se čte při startu serveru.
+    ui.add_head_html(f'<link rel="icon" href="{intranet_static.verze_url("favicon.ico")}">', shared=True)
+
     try:
         ui.run(
             title="Moje JIPka",

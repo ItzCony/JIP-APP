@@ -13,6 +13,7 @@ from openpyxl.worksheet.table import Table, TableStyleInfo
 from datetime import datetime, timedelta
 
 import intranet_data
+import intranet_static
 import intranet_logger
 import intranet_session
 from intranet_ui_utils import refreshable_na_klienta
@@ -406,7 +407,7 @@ def kviz_host_page(token: str):
     pristup = intranet_data.over_kviz_pristup(token)
     with ui.column().classes('w-full h-screen items-center justify-center p-4'):
         with ui.card().classes('gate-card login-wrap p-8 items-center'):
-            ui.image('/static/logo.png').classes('login-logo mb-6')
+            ui.image(intranet_static.verze_url('logo.png')).classes('login-logo mb-6')
 
             if not pristup:
                 # Odkaz rozeslaný předem není chyba — řekneme, odkdy platí.
@@ -1459,7 +1460,7 @@ def index_page(client: Client):
 
             else:
                 with ui.column().classes('w-full max-w-3xl items-center mt-20 skryt-pri-tisku'):
-                    try: ui.image('logo.png').classes('w-64 mb-6 skryt-pri-tisku')
+                    try: ui.image(intranet_static.verze_url('logo.png')).classes('w-64 mb-6 skryt-pri-tisku')
                     except Exception: pass
 
                     ui.label('Testovací systém JIP').classes('text-3xl font-bold text-blue-600 mb-8 text-center skryt-pri-tisku')

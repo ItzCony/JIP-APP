@@ -999,7 +999,9 @@ def vykresli_osobni_nastaveni(user_id, user_email, user_name):
             id_u, jm, msg = await asyncio.to_thread(intranet_data.overit_prihlaseni, user_email, input_stare.value)
 
             if id_u:
-                if intranet_data.heslo_je_silne(input_nove.value):
+                if input_nove.value == input_stare.value:
+                    ui.notify('Nové heslo musí být jiné než současné.', type='warning', position='top')
+                elif intranet_data.heslo_je_silne(input_nove.value):
                     uspech = await asyncio.to_thread(intranet_data.nastav_heslo_a_zrus_priznak, user_id, input_nove.value)
                     if uspech:
                         intranet_logger.log_activity(user_name, "Osobní profil", "Uživatel si změnil heslo")
@@ -5002,6 +5004,7 @@ def vykresli_spravu_uzivatelu(user_email, user_name, vsechna_prava=None):
                                             _u.get('base_vacation', 160.0), _u.get('carried_over_vacation', 0.0),
                                             None, _u.get('manager_id', []), [s['id'] for s in _u.get('spolecnosti', [])]
                                         )
+                                        intranet_session.vynut_odhlaseni(cil_mail, 'odhlaseni_heslo')
                                         intranet_logger.log_activity(user_name, "Správa uživatelů", f"Administrátor změnil heslo uživateli: {cil_mail}")
                                         ui.notify(f'Heslo změněno.', type='positive', position='top')
                                         dlg.close()
