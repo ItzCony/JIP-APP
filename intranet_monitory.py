@@ -979,8 +979,8 @@ def _smaz_data(tabulka: str, obdobi=None) -> tuple:
 # ============================================================
 # ==        ARCHIV BEZ OP (Kupi, Makro, Makro promo)        ==
 # ============================================================
-# Surová data z webu se jen kumulují pod sebe a exportují za období, v aplikaci
-# se nezobrazují. Sloupce souboru se berou podle POŘADÍ — názvy se mezi exporty
+# Surová data z webu se jen kumulují pod sebe a exportují za období; v aplikaci
+# je jen náhled po importech a stránkách. Sloupce souboru se berou podle POŘADÍ — názvy se mezi exporty
 # liší („nak"/„nák", u Makra chybí název „EAN (vnitřní):"). Datum importu (u Makra
 # i pobočka z názvu souboru) se v exportu přidá na konec, jako v ručním archivu.
 _ARCHIV_TABULKA = 'monitor_bez_op'
@@ -994,6 +994,10 @@ ARCHIVY = OrderedDict([
               'navic': ['datum'],
               # Archiv drží jen zboží v akci (vyplněná Prodejna) — ~1 000 z 30 000 řádků.
               'povinny': 12,
+              # Vzor má výchozí písmo Arial CE 10, ceny a koef 12 b s formátem čísla.
+              'font': 'Arial CE', 'pismo': 10,
+              'formaty': {4: ('General', 'right'), 8: ('#,##0.00', None, 12),
+                          9: ('#,##0.00', None, 12), 10: ('0.0000', None, 12)},
               # Hlavička exportu: (výška řádku, [(šířka sloupce, styl z _styly_hlavicky)])
               'hlavicka': (24.75, [(10.71, 'kupi_ram'), (30.71, 'kupi_ram'), (20.71, 'kupi_ram'),
                                    (10.71, 'kupi_ram'), (8.71, 'kupi_ram_vpravo'),
@@ -1008,20 +1012,23 @@ ARCHIVY = OrderedDict([
                            'Cena za jednotku s DPH', 'Cena za balení bez DPH',
                            'Cena za balení s DPH', 'EAN (vnitřní):', 'EAN:',
                            'Oblíbený sortiment', 'Akční zboží', 'Platnost akce do'],
-               'navic': ['staženo z webu', 'makro'], 'pobocka': True,
+               # Ve vzoru je „staženo z webu" text rrrr-mm-dd (formát @), ne datum.
+               'navic': ['staženo z webu', 'makro'], 'pobocka': True, 'datum_text': True,
                'hlavicka': (50.25, [(8.29, 'makro_zluta10'), (3, 'makro_zluta8'),
                                     (3.57, 'makro_zluta8'), (77.14, 'makro_zluta10'),
                                     (14.29, 'makro_zluta_stred')]
                             + [(2.57, 'makro_stred')] * 5 + [(2.57, 'makro')] * 4
-                            + [(15.57, 'makro_stred'), (15.14, 'makro_stred'), (16.14, 'makro')])}),
+                            + [(15.57, 'makro_stred'), (15.14, 'makro_stred'), (16.14, 'makro')]),
+               'autosirka': True}),
     ('promo', {'monitor': 'makro', 'nazev': 'Promo', 'list': 'promo',
                'sloupce': ['Kód zboží', 'URL', 'Název položky', 'EAN', 'bal', 'Cena za kus',
                            'Cena za balení', 'Cena za jednotku', 'Množ. sleva',
                            'Množ. sleva/kus'],
-               'navic': ['staženo z webu', 'makro'], 'pobocka': True,
+               'navic': ['staženo z webu', 'makro'], 'pobocka': True, 'datum_text': True,
                'hlavicka': (None, [(13.14, 'promo_ram'), (2.43, 'promo_ram'), (66.71, 'promo_ram'),
                                    (1, 'promo')] + [(1, 'promo_ram')] * 5
-                            + [(15.57, 'promo_ram'), (14.71, 'makro_stred'), (12, 'makro')])}),
+                            + [(15.57, 'promo_ram'), (14.71, 'makro_stred'), (12, 'makro')]),
+               'autosirka': True}),
     # iTesco (vzor „itesco.xlsx"): hlavička začíná „Kategorie", výchozí písmo sešitu
     # Calibri 12, Cena (text) zarovnaná vpravo s formátem Kč, datum v krátkém formátu
     # Excelu (č. 14) a sloupec „datum" v hlavičce bez stylu.
@@ -1195,14 +1202,16 @@ def _archiv_export_sync(sada: str, od_iso: str, do_iso: str, povolene=None,
                                  f'— zužte období.')
         vyska, sloupce = spec['hlavicka']
         styly = _styly_hlavicky()
+        pismo = spec.get('font', 'Calibri')
 
         def _novy_sesit():
             wb = Workbook(write_only=True)
             if spec.get('pismo'):
                 # Výchozí písmo sešitu (font č. 0) — buňky bez stylu ho dědí, takže
-                # se nemusí stylovat statisíce datových buněk po jedné.
-                wb._fonts = IndexedList([Font(name='Calibri', sz=spec['pismo'], family=2,
-                                              scheme='minor')])
+                # se nemusí stylovat statisíce datových buněk po jedné. scheme=minor
+                # by z jiného písma než Calibri udělalo písmo motivu (Calibri).
+                wb._fonts = IndexedList([Font(name=pismo, sz=spec['pismo'], family=2,
+                                              scheme='minor' if pismo == 'Calibri' else None)])
             ws = wb.create_sheet(spec['list'])
             ws.freeze_panes = 'A2'
             if vyska:
@@ -1222,8 +1231,11 @@ def _archiv_export_sync(sada: str, od_iso: str, do_iso: str, povolene=None,
         # Hodnota = [sešit, list, kód jak stál v archivu, počet řádků].
         sesity = {} if po_nakupcich else {None: [*_novy_sesit(), '', 0]}
         format_data = spec.get('format_data', 'd.m.yyyy')
-        formaty = {i: (fmt, Alignment(horizontal=vodorovne))
-                   for i, (fmt, vodorovne) in spec.get('formaty', {}).items()}
+        # formaty: {sloupec: (formát, zarovnání[, velikost písma])}
+        formaty = {i: (f[0], Alignment(horizontal=f[1]),
+                       Font(name=pismo, sz=f[2]) if len(f) > 2 else None)
+                   for i, f in spec.get('formaty', {}).items()}
+        stred = Alignment(horizontal='center')
         cur = conn.cursor(buffered=False)
         cur.execute(f'SELECT datum, misto, data {podminka} ORDER BY datum, id', params)
         pocet = 0
@@ -1244,13 +1256,21 @@ def _archiv_export_sync(sada: str, od_iso: str, do_iso: str, povolene=None,
                          f'do jednoho listu Excelu — zužte období.')
                 continue
             ws = sesit[1]
-            for i, (fmt, zarovnani) in formaty.items():
+            for i, (fmt, zarovnani, font) in formaty.items():
                 if radek[i] is not None:
                     radek[i] = WriteOnlyCell(ws, value=radek[i])
                     radek[i].number_format = fmt
                     radek[i].alignment = zarovnani
-            bunka = WriteOnlyCell(ws, value=datum)
-            bunka.number_format = format_data
+                    if font:
+                        radek[i].font = font
+            if spec.get('datum_text'):
+                # „staženo z webu" — ve vzoru text rrrr-mm-dd na střed.
+                bunka = WriteOnlyCell(ws, value=datum.isoformat())
+                bunka.number_format = '@'
+                bunka.alignment = stred
+            else:
+                bunka = WriteOnlyCell(ws, value=datum)
+                bunka.number_format = format_data
             ws.append(radek + [bunka] + ([misto] if spec.get('pobocka') else []))
             sesit[3] += 1
             pocet += 1
@@ -1289,6 +1309,78 @@ def _archiv_mesice_sync(sada: str) -> list:
     except Exception as e:
         print(f'[Monitory] Přehled měsíců bez OP: {e}')
         return []
+    finally:
+        conn.close()
+
+
+# Volba počtu řádků v náhledu uložených dat (0 = všechny; iTesco ~20 tis. řádků
+# je ~5 MB dat do prohlížeče, proto výchozích 500).
+_ARCHIV_RADKU = {100: '100', 500: '500', 1000: '1 000', 5000: '5 000', 0: 'Vše'}
+_ARCHIV_RADKU_VYCHOZI = 500
+
+
+def _archiv_davky_sync(sada: str) -> list:
+    """[(datum, místo, počet řádků)] uložených importů sady, nejnovější první."""
+    conn = intranet_data.get_db_connection()
+    if not conn:
+        return []
+    try:
+        cur = conn.cursor()
+        cur.execute(f'SELECT datum, misto, COUNT(*) FROM {_ARCHIV_TABULKA} WHERE sada=%s '
+                    'GROUP BY datum, misto ORDER BY datum DESC, misto', (sada,))
+        return cur.fetchall()
+    except Exception as e:
+        print(f'[Monitory] Přehled importů bez OP: {e}')
+        return []
+    finally:
+        conn.close()
+
+
+def _datum_cz(d: datetime.date) -> str:
+    return f'{d.day}.{d.month}.{d.year}'
+
+
+def _archiv_nahled_sync(sada: str, datum_iso: str, misto: str, limit: int,
+                        povolene=None) -> tuple:
+    """(řádky gridu, celkem) náhledu importu sada + datum + místo — prvních
+    `limit` řádků (0 = všechny). Řádek = uložený řádek 1:1 + datum importu
+    (u Makra i pobočka) na konci, jako v exportu. `povolene` = sortimenty
+    nákupčího — filtruje se v Pythonu (sloupec nákupčího má jen malý archiv
+    Kupi); None = vše, omezuje rovnou databáze."""
+    spec = ARCHIVY[sada]
+    i_sort = _archiv_sort_idx(sada)
+    if povolene is not None and (i_sort is None or not povolene):
+        return [], 0
+    conn = intranet_data.get_db_connection()
+    if not conn:
+        return [], 0
+    try:
+        cur = conn.cursor()
+        podminka = f'FROM {_ARCHIV_TABULKA} WHERE sada=%s AND datum=%s AND misto=%s'
+        params = (sada, datum_iso, misto)
+        if povolene is None:
+            cur.execute(f'SELECT COUNT(*) {podminka}', params)
+            celkem = cur.fetchone()[0]
+            cur.execute(f'SELECT data {podminka} ORDER BY id'
+                        + (' LIMIT %s' if limit else ''),
+                        params + ((limit,) if limit else ()))
+            radky = [json.loads(d) for (d,) in cur.fetchall()]
+        else:
+            cur.execute(f'SELECT data {podminka} ORDER BY id', params)
+            radky = [r for r in (json.loads(d) for (d,) in cur.fetchall())
+                     if _sort_kod(r[i_sort]) in povolene]
+            celkem = len(radky)
+            if limit:
+                radky = radky[:limit]
+        # Hodnoty jdou syrové, formát čísel a datumů dělá grid (viz _archiv_grid).
+        # Datum importu je datum jako ty uložené z Excelu, u Makra text rrrr-mm-dd.
+        d = datetime.date.fromisoformat(datum_iso).isoformat()
+        konec = [d if spec.get('datum_text') else f'{d} 00:00:00'] \
+            + ([misto] if spec.get('pobocka') else [])
+        return [{f'c{i}': v for i, v in enumerate(r + konec)} for r in radky], celkem
+    except Exception as e:
+        print(f'[Monitory] Náhled dat bez OP: {e}')
+        return [], 0
     finally:
         conn.close()
 
@@ -1763,6 +1855,27 @@ _GRID_STYLE = (intranet_sankce._GRID_STYLE
                '; --ag-column-border: 1px solid #d4d4d8'
                '; --ag-header-column-border: 1px solid #d4d4d8'
                '; --ag-header-column-border-height: 100%')
+# Grid s třídou fit-vyska natáhne do spodku okna (rezerva = spodní odsazení
+# karty a stránky): při vykreslení, zobrazení (přepnutí záložky) i změně okna.
+# Argument % = id gridu.
+_FIT_VYSKA_JS = '''() => {
+  const el = getHtmlElement(%d);
+  if (!el) return;
+  if (!window.__fitVyska) {
+    window.__fitVyska = () => document.querySelectorAll('.fit-vyska')
+      .forEach((e) => e.__fit && e.__fit());
+    window.addEventListener('resize', window.__fitVyska);
+  }
+  if (!el.__fit) {
+    el.__fit = () => {
+      if (!el.offsetParent) return;
+      const top = el.getBoundingClientRect().top + window.scrollY;
+      el.style.height = Math.max(420, Math.floor(window.innerHeight - top - 64)) + 'px';
+    };
+    new IntersectionObserver(() => el.__fit()).observe(el);
+  }
+  el.__fit();
+}'''
 _GRID_CSS = (
     '.monitor-grid .ag-header-cell-filter-button{position:absolute;right:1px;bottom:1px;'
     'margin:0;opacity:0;background:#fff;border-radius:3px}'
@@ -2872,15 +2985,27 @@ def _zvonek_button(typ: str, user_id, user_name: str, obdobi_list: list, vychozi
 # ============================================================
 
 def _vykresli_bez_op(sady_imp: list, sady_exp: list, user_name: str, povolene):
-    """Záložka „bez OP" u Kupi a Makra (u iTesco celá stránka): jeden společný
-    import (Makro × Promo pozná sám podle souboru), export po sadách — víc sad → podzáložky.
+    """Záložka „bez OP" u Kupi a Makra (u iTesco celá stránka): náhled uložených dat
+    po sadách (víc sad → podzáložky), v jeho liště Export / Export dat / Nahrát data
+    jako u monitoru. Import je společný (Makro × Promo pozná sám podle souboru).
     `povolene` = sortimenty nákupčího, export pak nese jen jeho řádky; None = správce."""
-    obnov = {}    # sada → znovunačtení importovaných měsíců v jejím exportu
-    if sady_imp:
-        _archiv_import_karta(sady_imp, user_name, obnov)
+    obnov = {}    # sada → znovunačtení seznamu importů v jejím náhledu
+
+    async def _po_importu(sady_s_daty):
+        for s in sady_s_daty:
+            if s in obnov:
+                await obnov[s]()
+
+    nahrat = (lambda: _otevri_archiv_import(sady_imp, user_name, _po_importu)) \
+        if sady_imp else None
+    if not sady_exp:
+        # Smí nahrávat, ale do archivu nevidí — zbude samotné tlačítko.
+        if nahrat:
+            with ui.row().classes('w-full justify-end'):
+                _archiv_nahrat_button(nahrat)
+        return
     if len(sady_exp) == 1:
-        obnov[sady_exp[0]] = _archiv_export_karta(sady_exp[0], user_name, povolene)
-    if len(sady_exp) < 2:
+        obnov[sady_exp[0]] = _archiv_data_karta(sady_exp[0], user_name, povolene, nahrat)
         return
     with ui.tabs().props('align=left active-color=primary indicator-color=primary') \
             .classes('w-full border-b border-gray-200') as tabs:
@@ -2889,18 +3014,38 @@ def _vykresli_bez_op(sady_imp: list, sady_exp: list, user_name: str, povolene):
     with ui.tab_panels(tabs, value=sady_exp[0]).classes('w-full pt-4'):
         for s in sady_exp:
             with ui.tab_panel(s):
-                obnov[s] = _archiv_export_karta(s, user_name, povolene)
+                obnov[s] = _archiv_data_karta(s, user_name, povolene, nahrat)
 
 
-def _archiv_import_karta(sady: list, user_name: str, obnov: dict):
-    dnes = datetime.date.today()
+def _archiv_nahrat_button(on_click):
+    """Stejné tlačítko jako „Nahrát data" u monitoru (_import_button)."""
+    ui.button('Nahrát data', icon='upload_file', on_click=on_click) \
+        .props('unelevated no-caps') \
+        .classes('bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-lg shadow-md px-5')
+
+
+def _otevri_archiv_import(sady: list, user_name: str, po_importu):
+    """Dialog „Nahrát data" sekce bez OP: víc souborů najednou, sadu (Makro × Promo)
+    i pobočku pozná import sám podle souboru. Po importu zavolá po_importu(sady)."""
+    spec = ARCHIVY[sady[0]]
     cekajici = []    # (jméno, bajty) — nahrané, čekají na „Importovat"
-
-    with ui.card().classes('p-6 rounded-2xl gap-3').style('max-width: 560px;'):
-        ui.label('Import').classes('text-base font-bold text-gray-700')
-        inp_datum = ui.input(ARCHIVY[sady[0]]['navic'][0].capitalize(), value=dnes.isoformat()) \
+    with ui.dialog() as dlg, ui.card().classes('p-6 rounded-2xl gap-3') \
+            .style('min-width: 480px; max-width: 560px'):
+        with ui.row().classes('items-center gap-2'):
+            ui.icon('upload_file', color='primary').classes('text-2xl')
+            ui.label(f'Nahrát data – {spec["nazev"]} bez OP') \
+                .classes('text-xl font-bold text-gray-800')
+        s_pobockou = ' a pobočkou' if any(ARCHIVY[s].get('pobocka') for s in sady) else ''
+        ui.label(f'Data se do archivu přidávají; import se stejným datem{s_pobockou} '
+                 'nahradí dříve nahraná data.'
+                 + (' Sestavu (' + ' × '.join(ARCHIVY[s]['nazev'] for s in sady)
+                    + ') pozná import podle souboru.' if len(sady) > 1 else '')) \
+            .classes('text-xs text-gray-500 -mt-1')
+        inp_datum = ui.input(spec['navic'][0].capitalize(),
+                             value=datetime.date.today().isoformat()) \
             .props('type=date outlined dense').classes('w-56')
         seznam = ui.label('').classes('text-sm text-gray-600')
+        seznam.set_visibility(False)
 
         async def _on_upload(e):
             raw, jmeno = await _nacti_upload(e)
@@ -2910,18 +3055,22 @@ def _archiv_import_karta(sady: list, user_name: str, obnov: dict):
                 return
             cekajici.append((jmeno or 'soubor.xlsx', raw))
             seznam.set_text('Připraveno: ' + ', '.join(j for j, _ in cekajici))
+            seznam.set_visibility(True)
             btn_import.set_visibility(True)
 
         up = ui.upload(on_upload=_on_upload, auto_upload=True, multiple=True,
-                       max_file_size=50_000_000, label='Vybrat soubory .xlsx') \
-            .props('accept=.xlsx').classes('w-full')
+                       max_file_size=50_000_000,
+                       label='Vybrat soubory .xlsx (lze víc najednou)') \
+            .props('accept=.xlsx batch').classes('w-full')    # batch: reset() nezruší rozpracované soubory
 
         async def _importuj():
             datum = (inp_datum.value or '').strip()
+            if not datum:
+                ui.notify('Zadejte datum.', type='warning')
+                return
             soubory = list(cekajici)
             cekajici.clear()
-            seznam.set_text('')
-            btn_import.set_visibility(False)
+            # Kolečko vzniká nad otevřeným dialogem; ten se zavře až po importu.
             kol_dlg, _, _ = prekryv_kolecko('Importuji…', procenta=False)
             kol_dlg.open()
             vysledky = []
@@ -2931,6 +3080,7 @@ def _archiv_import_karta(sady: list, user_name: str, obnov: dict):
                         _archiv_import_sync, raw, sady, datum, jmeno, user_name)))
             finally:
                 kol_dlg.close()
+                dlg.close()
             for jmeno, sada, pridano, nahrazeno, pobocka, err in vysledky:
                 if err:
                     ui.notify(f'{jmeno}: {err}', type='negative', timeout=10000)
@@ -2941,43 +3091,49 @@ def _archiv_import_karta(sady: list, user_name: str, obnov: dict):
                     user_name, 'Monitor', f'Import bez OP – {kde} {datum}: {pridano} řádků{navic}')
                 ui.notify(f'{kde} {datum}: přidáno {pridano} řádků{navic}.',
                           type='positive', position='top-right', timeout=6000)
-            for s in {v[1] for v in vysledky if not v[5] and v[1] in obnov}:
-                await obnov[s]()
+            await po_importu({v[1] for v in vysledky if not v[5]})
 
-        btn_import = ui.button('Importovat', icon='play_arrow', on_click=_importuj) \
-            .props('unelevated no-caps').classes('bg-blue-600 text-white')
-        btn_import.set_visibility(False)
+        with ui.row().classes('w-full justify-end gap-2'):
+            ui.button('Zavřít', on_click=dlg.close).props('flat no-caps color=grey-7')
+            btn_import = ui.button('Importovat', icon='play_arrow', on_click=_importuj) \
+                .props('unelevated no-caps').classes('bg-blue-600 text-white')
+            btn_import.set_visibility(False)
+    dlg.open()
 
 
-def _archiv_export_karta(sada: str, user_name: str, povolene=None):
-    """Karta exportu jedné sady; vrací funkci, která znovu načte importované měsíce."""
+async def _otevri_archiv_export(sada: str, user_name: str, povolene, po_nakupcich: bool):
+    """Dialog exportu jedné sady za zvolené období — .xlsx, u „Export dat" ZIP
+    s .xlsx pro každého nákupčího (kód sortimentu) zvlášť."""
+    spec = ARCHIVY[sada]
     dnes = datetime.date.today()
-    with ui.card().classes('p-6 rounded-2xl gap-3').style('max-width: 560px;'):
-        ui.label('Export').classes('text-base font-bold text-gray-700')
+    nadpis = 'Export dat' if po_nakupcich else 'Export'
+    ikona = 'folder_zip' if po_nakupcich else 'download'
+    with ui.dialog() as dlg, ui.card().classes('p-6 rounded-2xl gap-3') \
+            .style('min-width: 480px; max-width: 560px'):
+        with ui.row().classes('items-center gap-2'):
+            ui.icon(ikona, color='primary').classes('text-2xl')
+            ui.label(f'{nadpis} – {spec["nazev"]} bez OP') \
+                .classes('text-xl font-bold text-gray-800')
+        ui.label(('Stáhne ZIP: pro každého nákupčího (kód sortimentu) zvlášť .xlsx'
+                  if po_nakupcich else 'Stáhne .xlsx')
+                 + ' se všemi importy zvoleného období.'
+                 + (' Jen řádky vašich sortimentů.' if povolene is not None else '')) \
+            .classes('text-xs text-gray-500 -mt-1')
         # Klíč volby je rovnou „od|do" měsíce — výběr jen předvyplní období níže.
         vyber_mesic = ui.select({}, label='Importované měsíce') \
             .props('outlined dense').classes('w-full')
-
-        def _na_mesic(e):
-            if e.value:
-                inp_od.value, inp_do.value = e.value.split('|')
-        vyber_mesic.on_value_change(_na_mesic)
-
-        async def _nacti_mesice():
-            mesice = await asyncio.to_thread(_archiv_mesice_sync, sada)
-            vyber_mesic.set_options({
-                f'{datetime.date(r, m, 1)}|{datetime.date(r, m, calendar.monthrange(r, m)[1])}':
-                    f'{m:02d}/{r} — {n:,} řádků'.replace(',', ' ')
-                for r, m, n in mesice}, value=vyber_mesic.value)
-
-        ui.timer(0, _nacti_mesice, once=True)
         with ui.row().classes('items-center gap-2 w-full no-wrap'):
             inp_od = ui.input('Od', value=dnes.replace(month=1, day=1).isoformat()) \
                 .props('type=date outlined dense').classes('flex-1')
             inp_do = ui.input('Do', value=dnes.isoformat()) \
                 .props('type=date outlined dense').classes('flex-1')
 
-        async def _exportuj(po_nakupcich: bool = False):
+        def _na_mesic(e):
+            if e.value:
+                inp_od.value, inp_do.value = e.value.split('|')
+        vyber_mesic.on_value_change(_na_mesic)
+
+        async def _exportuj():
             od, do = (inp_od.value or '').strip(), (inp_do.value or '').strip()
             if not od or not do or od > do:
                 ui.notify('Zadejte platné období (Od ≤ Do).', type='warning')
@@ -2992,21 +3148,211 @@ def _archiv_export_karta(sada: str, user_name: str, povolene=None):
             if err:
                 ui.notify(err, type='negative', timeout=8000)
                 return
-            zaklad = f'{ARCHIVY[sada].get("soubor", ARCHIVY[sada]["nazev"] + "_bez_OP")}_{od}_{do}'
+            dlg.close()
+            zaklad = f'{spec.get("soubor", spec["nazev"] + "_bez_OP")}_{od}_{do}'
             intranet_sankce._stahni_pres_http(
                 data, f'{zaklad}_po_nakupcich.zip' if po_nakupcich else f'{zaklad}.xlsx')
             intranet_logger.log_activity(
                 user_name, 'Monitor',
                 f'Export {"dat po nákupčích " if po_nakupcich else ""}bez OP – '
-                f'{ARCHIVY[sada]["nazev"]} {od}–{do}: {pocet} řádků')
+                f'{spec["nazev"]} {od}–{do}: {pocet} řádků')
 
-        with ui.row().classes('items-center gap-2'):
-            ui.button('Exportovat .xlsx', icon='download', on_click=lambda: _exportuj()) \
-                .props('color=secondary outline no-caps')
+        with ui.row().classes('w-full justify-end gap-2'):
+            ui.button('Zavřít', on_click=dlg.close).props('flat no-caps color=grey-7')
+            ui.button('Exportovat', icon=ikona, on_click=_exportuj) \
+                .props('unelevated no-caps').classes('bg-blue-600 text-white')
+    dlg.open()
+    # Měsíce se načtou až v otevřeném dialogu — vždy čerstvé, i hned po importu.
+    mesice = await asyncio.to_thread(_archiv_mesice_sync, sada)
+    vyber_mesic.set_options({
+        f'{datetime.date(r, m, 1)}|{datetime.date(r, m, calendar.monthrange(r, m)[1])}':
+            f'{m:02d}/{r} — {n:,} řádků'.replace(',', ' ')
+        for r, m, n in mesice})
+
+
+# Náhled uložených dat bez OP vypadá jako vzorový sešit (viz _archiv_grid).
+# Písmo a velikost vzoru nese prvek gridu v proměnných, hlavička je bílá jako
+# řádek sešitu, její text dědí styl buňky hlavičky (barva, tučnost, velikost).
+_XL_CSS = (
+    # Excel přečnívající text ořízne, nedává „…".
+    '.xl-grid .ag-cell,.xl-grid .ag-cell-value,.xl-grid .ag-header-cell-text'
+    '{text-overflow:clip}'
+    '.xl-grid .ag-cell{font-family:var(--xl-pismo);font-size:var(--xl-velikost);color:#000}'
+    '.xl-grid .ag-header-cell{font-family:var(--xl-pismo);font-size:var(--xl-velikost);'
+    'font-weight:normal;color:#000;background:#fff}'
+    '.xl-grid .ag-header-cell-label,.xl-grid .ag-header-cell-text{font:inherit;color:inherit}'
+    '.xl-grid .xl-h-center .ag-header-cell-label{justify-content:center}'
+    '.xl-grid .xl-h-right .ag-header-cell-label{justify-content:flex-end}'
+    '.xl-grid .xl-h-top .ag-header-cell-label{align-self:stretch;align-items:flex-start}'
+    '.xl-grid .xl-h-bottom .ag-header-cell-label{align-self:stretch;align-items:flex-end}'
+)
+# Datumy z Excelu leží v datech jako „rrrr-mm-dd hh:mm:ss" (Makro „Platnost
+# akce do" i s časem) — datumové formáty vzorů ukazují jen datum.
+_XL_DATUM = r'/^(\d{4})-(\d{2})-(\d{2}) \d{2}:\d{2}:\d{2}(\.\d+)?$/'
+
+
+# Sady s 'autosirka': šířka sloupce = nejdelší text (všech řádků, ne jen
+# vykreslených jako u autoSizeColumns AG Gridu) nebo hlavička — zalamovaná
+# hlavička jen nejdelším slovem. Výsledek jde do minWidth i flex, takže
+# zbylé místo se dělí poměrově a nic se neořízne. Měří canvas písmem buněk.
+_AUTOSIRKA_JS = '''(p) => {
+  const ctx = (window.__xlCtx ||= document.createElement('canvas').getContext('2d'));
+  const radky = [];
+  p.api.forEachNode((n) => radky.push(n.data));
+  const defs = p.api.getColumnDefs();
+  for (const c of defs) {
+    const cs = (typeof c.cellStyle === 'object' && c.cellStyle) || {}, hs = c.headerStyle || {};
+    ctx.font = `${hs.fontWeight || 'normal'} ${hs.fontSize || __VEL__} ${__FAM__}`;
+    const slova = c.wrapHeaderText ? (c.headerName || '').split(/\\s+/) : [c.headerName || ''];
+    let w = Math.max(...slova.map((s) => ctx.measureText(s).width)) + 16;
+    ctx.font = `${cs.fontWeight || 'normal'} ${cs.fontSize || __VEL__} ${__FAM__}`;
+    for (const r of radky) {
+      const v = r[c.field];
+      if (v === null || v === undefined || v === '') continue;
+      w = Math.max(w, ctx.measureText(c.valueFormatter ? c.valueFormatter({value: v}) : String(v)).width + 10);
+    }
+    c.minWidth = c.flex = Math.ceil(w);
+    delete c.width;
+  }
+  p.api.setGridOption('columnDefs', defs);
+}'''
+
+
+def _xl_cislo_js(fmt) -> str:
+    """JS výraz: číslo `v` → text jako v českém Excelu podle formátu sloupce
+    (0.0000, #,##0.00, #,##0.00 "Kč"); jinak General — nejvýš 15 platných číslic."""
+    m = re.fullmatch(r'(#,##)?0(?:\.(0+))?(.*)', fmt or '')
+    if not m:
+        return "String(+v.toPrecision(15)).replace('.', ',')"
+    des = len(m[2] or '')
+    pripona = re.sub(r'\\(.)', r'\1', m[3]).replace('"', '')
+    return (f"v.toLocaleString('cs-CZ', {{minimumFractionDigits: {des}, "
+            f"maximumFractionDigits: {des}, useGrouping: {'true' if m[1] else 'false'}}})"
+            + (f' + {json.dumps(pripona)}' if pripona else ''))
+
+
+def _archiv_grid(spec: dict) -> tuple:
+    """(volby gridu, styl prvku) náhledu archivu jako vzorový sešit: šířky
+    sloupců (znaky → px), výšky řádků, hlavička ze _styly_hlavicky(), buňky
+    podle `font`/`pismo`/`formaty` (stejně jako export). Excel zarovná čísla
+    a datumy vpravo, text vlevo, pokud sloupec nemá zarovnání vlastní.
+    Šířka vzoru je minimum, flex sloupce poměrově roztáhne na celý grid."""
+    from types import SimpleNamespace
+    pismo, pt = spec.get('font', 'Calibri'), spec.get('pismo', 11)
+    # Šířka číslice výchozího písma a výchozí řádek, z nich Excel počítá
+    # rozměry: Calibri 11 / Arial 10 → 7 px a 15 b, Calibri 12 → 8 px a 15,75 b.
+    cislice, radek_pt = (8, 15.75) if pt >= 12 else (7, 15)
+    styly = _styly_hlavicky()
+    vyska, sloupce = spec['hlavicka']
+    defs = []
+    for i, (nazev, (sirka, styl)) in enumerate(zip(spec['sloupce'] + spec['navic'], sloupce)):
+        s = styly.get(styl, {})
+        al = s.get('alignment')
+        hlav = _bunka_styl(SimpleNamespace(fill=s.get('fill'), font=s.get('font'), alignment=al))
+        if s.get('border'):
+            hlav['boxShadow'] = 'inset -1px -1px 0 #000'
+        tridy = ['xl-h-top' if al is not None and al.vertical == 'top' else 'xl-h-bottom']
+        if al is not None and al.horizontal in ('center', 'right'):
+            tridy.append('xl-h-' + al.horizontal)
+        fmt, zarovnani, bodu = (tuple(spec.get('formaty', {}).get(i, ())) + (None,) * 3)[:3]
+        if spec.get('datum_text') and i == len(spec['sloupce']):
+            zarovnani = 'center'       # „staženo z webu" — viz export
+        bunka = {'fontSize': f'{round(bodu * 4 / 3, 1)}px'} if bodu else {}
+        c = {'field': f'c{i}', 'headerName': nazev, 'headerStyle': hlav,
+             'headerClass': ' '.join(tridy), 'wrapHeaderText': bool(al is not None and al.wrap_text),
+             'minWidth': (w := int((256 * sirka + 128 // cislice) / 256 * cislice)), 'flex': w,
+             'sortable': False, 'resizable': True,
+             ':valueFormatter': ('(p) => { const v = p.value; if (typeof v === "number") return '
+                                 + _xl_cislo_js(fmt) + '; const m = ' + _XL_DATUM
+                                 + '.exec(v); return m ? +m[3] + "." + +m[2] + "." + m[1] : (v ?? ""); }'),
+             ':tooltipValueGetter': '(p) => p.valueFormatted ?? p.value'}
+        if zarovnani:
+            c['cellStyle'] = {**bunka, 'textAlign': zarovnani}
+        else:
+            c[':cellStyle'] = (f'(p) => Object.assign({json.dumps(bunka)}, {{textAlign: '
+                               f'typeof p.value === "number" || {_XL_DATUM}.test(p.value) '
+                               f'? "right" : "left"}})')
+        defs.append(c)
+    volby ={'columnDefs': defs, 'defaultColDef': {'cellDataType': False},
+             'headerHeight': round((vyska or radek_pt) * 4 / 3),
+             'rowHeight': round(radek_pt * 4 / 3)}
+    rodina = f'"{pismo}", ' + ('Carlito, ' if pismo == 'Calibri' else '') + 'Arial, sans-serif'
+    velikost = f'{round(pt * 4 / 3, 1)}px'
+    if spec.get('autosirka'):
+        volby[':onFirstDataRendered'] = _AUTOSIRKA_JS.replace('__FAM__', json.dumps(rodina)) \
+            .replace('__VEL__', json.dumps(velikost))
+    return volby, f'; --xl-pismo: {rodina}; --xl-velikost: {velikost}'
+
+
+def _archiv_data_karta(sada: str, user_name: str, povolene=None, nahrat=None):
+    """Náhled uložených dat jednoho importu — sloupce a hodnoty jako ve vzoru
+    (export), prvních N řádků podle volby (nebo všechny); grid sahá do spodku
+    okna. V liště Export / Export dat / Nahrát data (nahrat = otevření importu,
+    None = uživatel nahrávat nesmí). Vrací funkci, která znovu načte seznam importů."""
+    spec = ARCHIVY[sada]
+    radku = app.storage.user.get('monitor_archiv_radku', _ARCHIV_RADKU_VYCHOZI)
+    if radku not in _ARCHIV_RADKU:
+        radku = _ARCHIV_RADKU_VYCHOZI
+
+    with ui.card().classes('p-6 rounded-2xl gap-3 w-full'):
+        with ui.row().classes('items-center gap-3 w-full'):
+            ui.label('Uložená data').classes('text-base font-bold text-gray-700')
+            vyber = ui.select({}, label='Import').props('outlined dense').classes('w-48')
+            vyber_radku = ui.select(_ARCHIV_RADKU, value=radku, label='Řádků') \
+                .props('outlined dense').classes('w-28')
+            info = ui.label('').classes('text-sm text-gray-500')
+            ui.space()
+            # Stejná trojice tlačítek jako v liště monitoru; období se volí v dialogu.
+            ui.button(icon='download', text='Export',
+                      on_click=lambda: _otevri_archiv_export(sada, user_name, povolene, False)) \
+                .props('color=secondary outline dense no-caps') \
+                .tooltip('Stáhne .xlsx za zvolené období.')
             if _archiv_sort_idx(sada) is not None:
-                ui.button('Export dat', icon='folder_zip', on_click=lambda: _exportuj(True)) \
-                    .props('color=secondary outline no-caps') \
+                ui.button(icon='folder_zip', text='Export dat',
+                          on_click=lambda: _otevri_archiv_export(sada, user_name, povolene, True)) \
+                    .props('color=secondary outline dense no-caps') \
                     .tooltip('Stáhne ZIP: pro každého nákupčího (kód sortimentu) zvlášť .xlsx '
                              'za zvolené období.')
+            if nahrat:
+                _archiv_nahrat_button(nahrat)
+        ui.add_css(_XL_CSS)
+        volby, styl = _archiv_grid(spec)
+        grid = ui.aggrid({
+            **volby,
+            'rowData': [],
+            'suppressMovableColumns': True,
+            'enableCellTextSelection': True,
+        }, auto_size_columns=False).classes('w-full fit-vyska xl-grid') \
+            .style(_GRID_STYLE + '; height: calc(100vh - 230px)' + styl)
+        # Výšku do spodku okna dopočítá prohlížeč — nad gridem je podle stránky
+        # různě záložek. gridReady přijde po každém grid.update().
+        grid.on('gridReady', js_handler=_FIT_VYSKA_JS % grid.id)
 
-    return _nacti_mesice
+    async def _nacti(_=None):
+        radky, celkem = [], 0
+        limit = vyber_radku.value or 0
+        app.storage.user['monitor_archiv_radku'] = limit
+        if vyber.value:
+            datum_iso, misto = vyber.value.split('|')
+            radky, celkem = await asyncio.to_thread(
+                _archiv_nahled_sync, sada, datum_iso, misto, limit, povolene)
+        grid.options['rowData'] = radky
+        grid.update()
+        info.set_text(f'zobrazeno {len(radky):,} z {celkem:,}'.replace(',', ' ')
+                      if len(radky) < celkem else '')
+
+    vyber.on_value_change(_nacti)
+    vyber_radku.on_value_change(_nacti)
+
+    async def _nacti_importy():
+        davky = await asyncio.to_thread(_archiv_davky_sync, sada)
+        volby = {f'{d.isoformat()}|{m}': f'{_datum_cz(d)} {m}'.strip()
+                 for d, m, _ in davky}
+        stara = vyber.value
+        nova = stara if stara in volby else next(iter(volby), None)
+        vyber.set_options(volby, value=nova)
+        if nova == stara:          # jinak načte změna výběru
+            await _nacti()
+
+    ui.timer(0, _nacti_importy, once=True)
+    return _nacti_importy
