@@ -950,7 +950,7 @@ async def vykresli_kompletni_intranet(client: Client, aktivni_tab='prehled'):
         ma_vse or
         any(p in vsechna_prava for p in (
             'asm_zadatel', 'asm_office', 'asm_spravce',
-            'asm_spravce_bez_emailu', 'asm_vkladatel',
+            'asm_spravce_bez_emailu',
             'asm_navyseni_office', 'podklady_vr_ctenar', 'podklady_vr_spravce',
             'vstupenky_zadatel', 'vstupenky_kontrola'))
     )
@@ -978,7 +978,7 @@ async def vykresli_kompletni_intranet(client: Client, aktivni_tab='prehled'):
 
     # Analytické oddělení (Pobočkové bonusy): superadmin nebo právo „Analytické Oddělení".
     if (nastaveni.get('analyticke_zapnuty', True)
-            and intranet_prava.ma_pristup_analyticke(vsechna_prava)):
+            and intranet_prava.ma_pristup_import(vsechna_prava)):
         dostupne_taby.append('analyticke')
 
     _ma_gastrokurzy = (

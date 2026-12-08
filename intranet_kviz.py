@@ -97,9 +97,10 @@ def _nacti_csv(soubor):
     return df
 
 
-def uloz_nastaveni(typ):
-    """Uloží nastavení kvízu pro danou skupinu ('oz' nebo 'asm')."""
-    c = config[typ]
+def uloz_nastaveni(typ, navrh):
+    """Zkontroluje rozpracované nastavení skupiny ('oz' nebo 'asm') z formuláře a
+    teprve pak ho zveřejní a uloží — do té doby běží testy s původními hodnotami."""
+    c = dict(navrh)
     try:
         c['pocet_otazek']            = int(c['pocet_otazek'] or 1)
         c['casovy_limit_minuty']     = int(c['casovy_limit_minuty'] or 1)
@@ -118,7 +119,9 @@ def uloz_nastaveni(typ):
                 f'({c["pocet_otazek"]})! Opravte nastavení.',
                 type='negative', position='top', timeout=6000)
             return
-        intranet_data.zapis_json_atomicky(SOUBOR_NASTAVENI, config, indent=4)
+        intranet_data.zapis_json_atomicky(SOUBOR_NASTAVENI, {**config, typ: c}, indent=4)
+        config[typ].update(c)
+        navrh.update(c)
         label = 'ASM' if typ == 'asm' else 'OZ'
         ui.notify(f'Nastavení {label} bylo úspěšně uloženo!', type='positive', position='top')
     except Exception as e:
@@ -685,6 +688,9 @@ def index_page(client: Client):
     host_token = app.storage.user.get('kviz_host_token') if je_host else None
     login_token = None if je_host else _token
     klic = _klic_testu(user_id, host_token)
+    # Jen kvůli úvodní obrazovce; skutečná pojistka je ve spustit_test.
+    host_odevzdano = bool(host_token) and klic not in ROZPRACOVANE \
+        and intranet_data.kviz_pristup_odevzdan(host_token) is True
     state = {'jmeno': user_name, 'zobrazit_admin_panel': False, 'bezi_test': False,
              'vysledek': None, 'zobrazeny_index': None, 'nacitam': False}
     local_ui = {'cas_label': None, 'cas_vyzva': None}
@@ -1182,7 +1188,8 @@ def index_page(client: Client):
                                         ).classes('font-bold')
 
                                     edit_typ = state.get('admin_kviz_typ', 'oz')
-                                    c = config[edit_typ]
+                                    # Formulář upravuje kopii — testy ani přepínače výše ji neuvidí, dokud správce neuloží.
+                                    c = state.setdefault(f'navrh_{edit_typ}', dict(config[edit_typ]))
                                     soubory_skupiny = SOUBORY_OKRUHU[edit_typ]
                                     barva_skupiny = 'text-blue-700' if edit_typ == 'oz' else 'text-indigo-700'
 
@@ -1252,7 +1259,7 @@ def index_page(client: Client):
                                         _sl.on_value_change(lambda e: c.update(min_procento_uspesnosti=e.value))
                                     ui.button(
                                         f'💾 Uložit nastavení {edit_typ.upper()}',
-                                        on_click=lambda t=edit_typ: uloz_nastaveni(t)
+                                        on_click=lambda t=edit_typ, n=c: uloz_nastaveni(t, n)
                                     ).classes('w-64 h-12 mt-4 bg-green-500 hover:bg-green-600 text-white font-bold rounded-2xl shadow-md')
 
                             with ui.tab_panel(tab_otazky):
@@ -1473,7 +1480,10 @@ def index_page(client: Client):
                     with ui.row().classes('gap-4 items-center'):
                         if not je_host:
                             ui.button('Zpět na Přehled', on_click=_nav_na_prehled).classes('h-20 text-xl font-bold bg-gray-500 hover:bg-gray-600 text-white shadow-md rounded-2xl skryt-pri-tisku')
-                        ui.button('SPUSTIT TEST', on_click=spustit_test).classes(('kviz-na-celou ' if _kontrola_zapnuta() else '') + 'w-[25rem] h-20 text-3xl font-bold bg-blue-500 hover:bg-blue-600 text-white shadow-xl rounded-2xl skryt-pri-tisku')
+                        if host_odevzdano:
+                            ui.label('Test přes tento odkaz už byl odevzdán.').classes('text-2xl font-bold text-red-600 skryt-pri-tisku')
+                        else:
+                            ui.button('SPUSTIT TEST', on_click=spustit_test).classes(('kviz-na-celou ' if _kontrola_zapnuta() else '') + 'w-[25rem] h-20 text-3xl font-bold bg-blue-500 hover:bg-blue-600 text-white shadow-xl rounded-2xl skryt-pri-tisku')
 
                     if is_admin:
                         ui.button('⚙️ Správa Kvízu', on_click=lambda: prepni_admin_panel(True)).classes('mt-12 w-64 h-12 text-lg bg-gray-800 hover:bg-gray-700 text-white shadow-md rounded-2xl skryt-pri-tisku')
@@ -1554,8 +1564,13 @@ def index_page(client: Client):
             cfg = config[kviz_typ]
             state['nacitam'] = True
             try:
-                # Čtení CSV mimo event loop — 20 lidí naráz by jinak zdrželo všechny.
-                otazky, chyba = await run.io_bound(nacti_otazky, kviz_typ, int(cfg['pocet_otazek']))
+                if host_token and (odevzdano := await run.io_bound(intranet_data.kviz_pristup_odevzdan, host_token)) is not False:
+                    # Odkaz platí na jeden pokus; bez DB nejde ověřit → raději nespouštět.
+                    otazky, chyba = [], ('Test přes tento odkaz už byl odevzdán.' if odevzdano
+                                         else 'Odkaz se nepodařilo ověřit, zkuste to za chvíli znovu.')
+                else:
+                    # Čtení CSV mimo event loop — 20 lidí naráz by jinak zdrželo všechny.
+                    otazky, chyba = await run.io_bound(nacti_otazky, kviz_typ, int(cfg['pocet_otazek']))
             except Exception as e:
                 otazky, chyba = [], f'Otázky se nepodařilo načíst: {e}'
             finally:
@@ -1652,7 +1667,7 @@ def vykresli_vystup_kviz(user_name, vsechna_prava):
         if "vse" in vsechna_prava or "vystup_vse" in vsechna_prava:
             cursor.execute("SELECT v.id, COALESCE(u.name, v.host_jmeno) AS name, COALESCE(u.surname, v.host_prijmeni) AS surname, v.stav_testu, v.uspesnost, v.body, v.doba_trvani, v.datum FROM vysledky_kvizu v LEFT JOIN user u ON v.user_iduser = u.iduser ORDER BY v.datum DESC")
         else:
-            u_id = next((u['id'] for u in intranet_data.ziskej_vsechny_uzivatele().values() if f"{u['jmeno']} {u['prijmeni']}" == user_name), None)
+            u_id = app.storage.user.get('user_id')  # ne podle jména — jmenovci by viděli cizí výsledky
             cursor.execute("SELECT v.id, u.name, u.surname, v.stav_testu, v.uspesnost, v.body, v.doba_trvani, v.datum FROM vysledky_kvizu v JOIN user u ON v.user_iduser = u.iduser WHERE v.user_iduser = %s ORDER BY v.datum DESC", (u_id,))
 
         vysledky = cursor.fetchall()

@@ -6762,6 +6762,22 @@ def _klic_jako_excel(r: dict) -> tuple:
                  if p not in ('pozadovano', 'datum_zalozeni'))
 
 
+def _kt_serad(radky: list) -> list:
+    """Jako makro „Řazení NZisk" z Excelu: dodavatelé podle součtu Rozdíl dodáno Kč
+    vzestupně (největší propad nahoře), uvnitř dodavatele řádky stejně, „Celkem"
+    zůstává na konci skupiny. Stabilní — shody drží původní pořadí."""
+    skupiny, akt = [], []
+    for r in radky:        # skupina = detail dodavatele + jeho mezisoučet `_sub`
+        akt.append(r)
+        if r.get('_sub'):
+            skupiny.append(akt)
+            akt = []
+    def kc(r):
+        return _f(r.get('rozdil_dodano_kc')) or 0.0
+    skupiny.sort(key=lambda g: kc(g[-1]))
+    return [r for g in skupiny for r in sorted(g[:-1], key=kc) + g[-1:]] + akt
+
+
 # Vyjádření Unibrands — vlastní sloupec hned za „Vyjádření nákupčího". Vidí ho
 # všichni v sestavě, píše do něj jen role Unibrands (PRAVO_UNIBRANDS) a jen
 # u dodavatele UNIBRANDS (kontrola se opakuje i na serveru, JS jen zamkne buňku).
@@ -7271,6 +7287,9 @@ async def _vykresli_nedodavky(user_id, user_name, vsechna_prava):
                       .props('outlined dense options-dense display-value="(Vše)"').classes('w-44')
                       for pole, nazev in _KT_FILTRY}
             kt_sbal = ui.switch('Jen součty dodavatelů', value=False)
+            kt_serad = ui.switch('Seřadit dle rozdílu Kč', value=False).tooltip(
+                'Jako makro v Excelu: dodavatelé i jejich řádky podle Rozdíl dodáno Kč, '
+                'největší propad nahoře')
             ui.space()
             kt_info = ui.label('').classes('text-sm text-gray-500')
         kt_grid = ui.aggrid({
@@ -7349,6 +7368,8 @@ async def _vykresli_nedodavky(user_id, user_name, vsechna_prava):
             r['id'] = i
         d['celkem']['id'] = 'C'
         kt['hashe'] = {r['id']: r.pop('_hashe') for r in d['radky'] if '_hashe' in r}
+        if kt_serad.value:
+            d['radky'] = _kt_serad(d['radky'])
         kt['data'] = d
         _kt_vyjadreni()
         _nastav_grid(kt_grid, rowData=d['radky'],
@@ -7398,6 +7419,18 @@ async def _vykresli_nedodavky(user_id, user_name, vsechna_prava):
         s.on_value_change(_kt_zmena_filtru(pole, s))
     kt_sbal.on_value_change(_kt_zmena)
     kt_obd.on_value_change(_kt_zmena_obd)
+
+    def _kt_serad_zmena(e):
+        """Přeřadí načtená data bez dotazu do DB; vypnutí vrátí pořadí z Excelu
+        (`id` = pořadí, v jakém řádky přišly)."""
+        if not kt['data']:
+            return
+        r = kt['data']['radky']
+        kt['data']['radky'] = _kt_serad(r) if e.value else sorted(r, key=lambda x: x['id'])
+        _nastav_grid(kt_grid, rowData=kt['data']['radky'])
+        kt_grid.run_grid_method('onFilterChanged')   # filtr v hlavičce → mezisoučty
+
+    kt_serad.on_value_change(_kt_serad_zmena)
 
     async def _prepni(v: str):
         pohled['v'] = v

@@ -703,7 +703,7 @@ def vykresli_prehled(user_id, user_name, vsechna_prava):
         ('vse' in vsechna_prava or
          any(p in vsechna_prava for p in (
              'asm_zadatel', 'asm_office', 'asm_spravce',
-             'asm_spravce_bez_emailu', 'asm_vkladatel',
+             'asm_spravce_bez_emailu',
              'asm_navyseni_office', 'podklady_vr_ctenar', 'podklady_vr_spravce',
              'vstupenky_zadatel', 'vstupenky_kontrola'))
          ) and nastaveni.get('asm_zapnuty', True)
@@ -726,7 +726,7 @@ def vykresli_prehled(user_id, user_name, vsechna_prava):
     )
     ma_pristup_analyticke = (
         nastaveni.get('analyticke_zapnuty', True)
-        and intranet_prava.ma_pristup_analyticke(vsechna_prava)
+        and intranet_prava.ma_pristup_import(vsechna_prava)
     )
 
     ma_pristup_gastrokurzy = (

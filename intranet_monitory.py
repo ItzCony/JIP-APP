@@ -2796,7 +2796,7 @@ def _rozesli(typ: str, obdobi: str, prijemci: list, navic: str = '', priloha=Non
 
 
 def _sestav_vse(typ: str, obdobi: str) -> tuple:
-    """(bajty ZIPu, název ZIPu, řádků) — celé období, všechny listy v jednom
+    """(bajty sešitu, název souboru, řádků) — celé období, všechny listy v jednom
     sešitu, bez rozdělení na nákupčí. Bez řádků (None, None, 0)."""
     spec = MONITORY[typ]
     tabulka = spec['tabulka']
@@ -2821,7 +2821,7 @@ def _sestav_vse(typ: str, obdobi: str) -> tuple:
             [(ln, _export_cols(sl), rows, None) for ln, sl, rows in dat])
         pripona = 'xlsx'
     zaklad = f'monitor_{typ}_{intranet_sankce._safe_filename(obdobi)}'
-    return _zip_souboru([(f'{zaklad}.{pripona}', bajty)]), f'{zaklad}.zip', radku
+    return bajty, f'{zaklad}.{pripona}', radku
 
 
 # Když SMTP server limit nehlásí: 10 MB celé zprávy projde skoro všude.
@@ -2829,8 +2829,8 @@ _MAX_ZPRAVA = 10 * 1024 * 1024
 
 
 def _rozesli_vse(typ: str, obdobi: str, prijemci: list):
-    """ZIP celého období e-mailem správcům. Vrací (nedoručených e-mailů, poznámka),
-    None = bez dat. ZIP větší, než pošta pustí, nejde — e-mail odejde bez přílohy."""
+    """Sešit celého období e-mailem správcům. Vrací (nedoručených e-mailů, poznámka),
+    None = bez dat. Sešit větší, než pošta pustí, nejde — e-mail odejde bez přílohy."""
     bajty, nazev, radku = _sestav_vse(typ, obdobi)
     if not radku:
         return None
@@ -2841,7 +2841,7 @@ def _rozesli_vse(typ: str, obdobi: str, prijemci: list):
         navic = (f' Data mají {mb} MB, což je víc, než pošta pustí, proto je neposíláme '
                  'v příloze — stáhněte si je v portálu tlačítkem Export.')
         return (_rozesli(typ, obdobi, prijemci, navic),
-                f'ZIP má {mb} MB, přes limit pošty — e-maily odešly bez přílohy.')
+                f'Soubor má {mb} MB, přes limit pošty — e-maily odešly bez přílohy.')
     return (_rozesli(typ, obdobi, prijemci,
                      ' V příloze je posíláme kompletní, za všechny nákupčí.', (nazev, bajty)), '')
 
@@ -2849,7 +2849,7 @@ def _rozesli_vse(typ: str, obdobi: str, prijemci: list):
 def _zvonek_button(typ: str, user_id, user_name: str, obdobi_list: list, vychozi,
                    je_admin: bool):
     """Malý zvoneček (notifikace + e-mail nákupčím) a vedle „Rozeslat vše"
-    (totéž správcům monitoru, navíc ZIP celého období). `vychozi()` = období
+    (totéž správcům monitoru, navíc sešit celého období). `vychozi()` = období
     zvolené právě v gridu. E-mailové adresy příjemců vidí jen správce."""
     spec = MONITORY[typ]
 
@@ -2972,12 +2972,12 @@ def _zvonek_button(typ: str, user_id, user_name: str, obdobi_list: list, vychozi
 
     ui.button('Rozeslat vše', icon='forward_to_inbox', on_click=lambda: _dialog(
         'spravci', 'Rozeslat vše',
-        'Správci monitoru dostanou notifikaci a e-mail se ZIPem všech dat za období '
+        'Správci monitoru dostanou notifikaci a e-mail se sešitem všech dat za období '
         '(bez rozdělení na nákupčí):',
         f'Nikdo kromě vás nemá právo „Správce – {spec["nazev"]}".',
         _spravci_monitoru, _rozesli_vse, 'forward_to_inbox')) \
         .props('flat dense no-caps color=grey-7') \
-        .tooltip('Pošle e-mailem ZIP se všemi daty za období správcům monitoru.')
+        .tooltip('Pošle e-mailem sešit se všemi daty za období správcům monitoru.')
 
 
 # ============================================================

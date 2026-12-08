@@ -342,11 +342,6 @@ def _je_zadatel(p, formular=None):
     return _je_spravce(p) or _je_office(p) or "asm_zadatel" in p
 
 
-def _vidi_import(p):
-    """Smí do dlaždice „Data" (nahrávání číselníků). Správce nebo vkladatel."""
-    return _je_spravce(p) or "asm_vkladatel" in p
-
-
 def _vidi_vsechny_pripady(p, formular=None):
     """Office/správce vidí celou frontu; žadatel jen své případy."""
     return _je_office(p, formular)
@@ -354,7 +349,7 @@ def _vidi_vsechny_pripady(p, formular=None):
 
 def _ma_pristup(p):
     """Brána modulu — má uživatel přístup k dlaždici „Formuláře ASM"?"""
-    return (_je_zadatel(p) or _vidi_import(p)
+    return (_je_zadatel(p)
             or any(_je_zadatel(p, f) for f in _PRAVA_FORMULARE))
 
 
@@ -729,7 +724,7 @@ def _dt_cz(dt):
 
 
 # ============================================================================
-# Import číselníků (dlaždice „Data") — běží v threadu
+# Import číselníků (Analytické oddělení → Import) — běží v threadu
 # ============================================================================
 def _parse_dealer(raw_bytes):
     """Dealer (.xlsx i .xlsb) → [(klic, jmeno, asm, email)]. Hlavička na ř.5 (Klíč/Popis/
@@ -3950,7 +3945,7 @@ async def _vykresli_asm(user_id, user_name, vsechna_prava):
     # DB dotazy běží ve vlákně — nedrží event loop celého serveru
     await asyncio.to_thread(inicializace_asm_db)
     pohled = app.storage.user.get("asm_pohled")
-    if pohled == "data" and not _vidi_import(vsechna_prava):
+    if pohled == "data":     # dlaždice Data se přestěhovala do Analytického oddělení → Import
         pohled = None
     if pohled in ("zmena", "limity", "dodaci") and not _je_zadatel(vsechna_prava):
         pohled = None
@@ -3995,8 +3990,6 @@ async def _vykresli_asm(user_id, user_name, vsechna_prava):
             podtitul = "Formuláře pro správu zákazníků"
             if pohled == "zmena":
                 podtitul = "Změna zákazníků na OZ/ASM"
-            elif pohled == "data":
-                podtitul = "Data — týdenní import číselníků"
             elif pohled == "schuzky":
                 podtitul = "Rezervace ind. schůzky s vedoucími"
             elif pohled == "novy_oz":
@@ -4030,9 +4023,6 @@ async def _vykresli_asm(user_id, user_name, vsechna_prava):
         await intranet_vstupenky.vykresli_vstupenky(user_id, user_name, vsechna_prava,
                                                     deep_id=deep_vst)
         return
-    if pohled == "data":
-        _panel_data(user_name)
-        return
     if pohled == "zmena":
         await _view_zmena(user_id, user_name, vsechna_prava)
         return
@@ -4046,7 +4036,7 @@ async def _vykresli_asm(user_id, user_name, vsechna_prava):
     # Rozcestník dlaždic
     # Hláška o datech se týká jen formulářů — kdo sem chodí jen na schůzky, nemá ji vidět.
     _navyseni = _je_zadatel(vsechna_prava, "navyseni")
-    if _je_zadatel(vsechna_prava) or _vidi_import(vsechna_prava) or _navyseni:
+    if _je_zadatel(vsechna_prava) or _navyseni:
         with ui.row().classes(
                 "w-full items-center gap-2 mb-6 px-4 py-3 rounded-lg "
                 "bg-emerald-50 border border-emerald-200 text-emerald-800"):
@@ -4068,9 +4058,6 @@ async def _vykresli_asm(user_id, user_name, vsechna_prava):
         if _vidi_oz(vsechna_prava):
             _tile("🧑\u200d💼", "Nový OZ", "nový / změna OZ + evidence",
                   "border-teal-200", lambda: _nav("novy_oz"))
-        if _vidi_import(vsechna_prava):
-            _tile("⬆️", "Data", "Dealer + Kontaktní údaje VO",
-                  "border-blue-200", lambda: _nav("data"))
         if _vidi_schuzky(vsechna_prava):
             _tile("🗓️", "Schůzky s vedoucími", "rezervace individuální schůzky",
                   "border-indigo-200", lambda: _nav("schuzky"))
@@ -4082,7 +4069,7 @@ async def _vykresli_asm(user_id, user_name, vsechna_prava):
         if _vstupenky:
             _tile("🎟️", "Vstupenky Veletrh", "žádosti o vstupenky pro zákazníky",
                   "border-pink-200", lambda: _nav("vstupenky"))
-    if (not _je_zadatel(vsechna_prava) and not _vidi_import(vsechna_prava)
+    if (not _je_zadatel(vsechna_prava)
             and not _vidi_schuzky(vsechna_prava) and not _vidi_oz(vsechna_prava)
             and not _navyseni and not _podklady and not _vstupenky):
         with ui.column().classes("items-center py-20 gap-3 w-full"):
@@ -4169,7 +4156,8 @@ def _pocet_kontakty_oz() -> int:
         conn.close()
 
 
-def _panel_data(user_name):
+def _panel_data(user_name, po_importu):
+    """Import číselníků ASM — volá Analytické oddělení → Import; po_importu překreslí panel."""
     drzeny = {"dealer_raw": None, "dealer_name": "", "kontakty_raw": None, "kontakty_name": "",
               "gist_raw": None, "gist_name": "",
               "kontakty_oz_raw": None, "kontakty_oz_name": ""}
@@ -4283,7 +4271,7 @@ def _panel_data(user_name):
                           type="positive", position="top-right", timeout=6000)
                 drzeny["dealer_raw"] = drzeny["kontakty_raw"] = None
                 drzeny["kontakty_oz_raw"] = drzeny["gist_raw"] = None
-                _refresh()
+                po_importu()
 
         with ui.row().classes("w-full justify-end mt-3"):
             btn = ui.button("Importovat data", icon="cloud_upload", on_click=_import_click) \

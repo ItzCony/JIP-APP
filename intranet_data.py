@@ -2783,6 +2783,21 @@ def stav_kviz_pristupu(token):
         if cursor: cursor.close()
         if conn: conn.close()
 
+def kviz_pristup_odevzdan(token):
+    """True = přes odkaz už je odevzdaný test (odkaz platí na jeden pokus).
+    None = nelze ověřit (výpadek DB)."""
+    conn = get_db_connection()
+    if not conn: return None
+    cursor = None
+    try:
+        cursor = conn.cursor(buffered=True)
+        cursor.execute("SELECT 1 FROM vysledky_kvizu WHERE pristup_token = %s LIMIT 1", (token,))
+        return cursor.fetchone() is not None
+    except Exception: return None
+    finally:
+        if cursor: cursor.close()
+        if conn: conn.close()
+
 def seznam_kviz_pristupu(vytvoril_id=None, limit=200):
     """Poslední vygenerované přístupy včetně propadlých. vytvoril_id = jen
     odkazy, které ten člověk sám vygeneroval; None = všechny (admin)."""
