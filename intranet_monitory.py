@@ -107,6 +107,11 @@ MONITORY = OrderedDict([
     ('tamda', {
         'nazev': 'TAMDA', 'emoji': '🛍️', 'tabulka': 'monitor_tamda',
         'listy': ('porovnání',), 'klic': ('id', 'kod_jip', 'k2'),
+        # #N/A v nák-sort = není k dispozici (viz _NEDOSTUPNE). Sestava je .xlsb
+        # a pyxlsb vrací #N/A jako '0x2a'; '#N/A' pro případ nahrání .xlsx.
+        'nedostupne': ('#N/A', '0X2A'),
+        # Oznámení nese jen datum vkladu (import_at), ne rozsah období.
+        'oznameni_datum_vkladu': True,
         # Hustší grid: písmo, šířky a výšky × 0,8 (jen obrazovka, export ne).
         'meritko': 0.8,
         'border': 'border-sky-200', 'btn': 'bg-sky-600 hover:bg-sky-700',
@@ -2778,18 +2783,41 @@ def _zapis_rozeslani(typ: str, druh: str, obdobi: str, prijemcu: int, kdo: str):
         conn.close()
 
 
+def _datum_vkladu(tabulka: str, obdobi: str) -> str:
+    """Datum posledního nahrání období (dd.mm.rrrr); bez záznamu dnešek."""
+    kdy = None
+    conn = intranet_data.get_db_connection()
+    if conn:
+        try:
+            cur = conn.cursor()
+            cur.execute(f'SELECT MAX(import_at) FROM {tabulka} WHERE obdobi=%s', (obdobi,))
+            kdy = (cur.fetchone() or (None,))[0]
+            cur.close()
+        except Exception as e:
+            print(f'[monitory] Datum vkladu nejde načíst: {e}')
+        finally:
+            conn.close()
+    return (kdy or datetime.datetime.now()).strftime('%d.%m.%Y')
+
+
 def _rozesli(typ: str, obdobi: str, prijemci: list, navic: str = '', priloha=None) -> int:
     """Notifikace do zvonečku + e-mail každému z `prijemci`.
     Vrací počet e-mailů, které se NEpodařilo odeslat."""
-    mon = MONITORY[typ]['nazev']
-    text = (f'Dobrý den,\n\ndo Monitoru {mon} byla nahrána data za období {obdobi}.{navic}\n\n'
+    spec = MONITORY[typ]
+    mon = spec['nazev']
+    if spec.get('oznameni_datum_vkladu'):
+        co = f'data {_datum_vkladu(spec["tabulka"], obdobi)}'
+        navic = navic or ' Stáhněte si soubor v exportu.'
+    else:
+        co = f'data za období {obdobi}'
+    text = (f'Dobrý den,\n\ndo Monitoru {mon} byla nahrána {co}.{navic}\n\n'
             f'Otevřít portál: {intranet_data.APP_URL}\n\n'
             'Tato zpráva byla odeslána automaticky systémem MojeJIPka.')
     chyb = 0
     for uid, _, email, _ in prijemci:
-        intranet_notifikace.pridej(uid, f'Monitor {mon}: nahrána data za období {obdobi}.')
+        intranet_notifikace.pridej(uid, f'Monitor {mon}: nahrána {co}.')
         if not intranet_emaily.odesli_upozorneni_email(
-                email, f'Monitor {mon} – nahrána data za období {obdobi}', text,
+                email, f'Monitor {mon} – nahrána {co}', text,
                 prilohy=[priloha] if priloha else None):
             chyb += 1
     return chyb
