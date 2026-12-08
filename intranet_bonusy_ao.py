@@ -27,6 +27,7 @@ import intranet_data
 import intranet_jobs
 import intranet_kontakty_asm
 import intranet_kpi
+import intranet_ucetarna
 import intranet_logger
 import intranet_prava
 import intranet_sankce
@@ -2256,6 +2257,7 @@ def vykresli_analyticke(user_id: int, user_name: str, vsechna_prava: list):
     sekce_klic = f'analyticke_sekce_{user_id}'       # dlaždice v Přehledu ho nuluje
     pobocka_klic = f'bonusy_ao_pobocka_{user_id}'
     plny = intranet_prava.ma_pristup_analyticke(vsechna_prava)   # jinak jen vkladatel → rovnou Import
+    ucetarna = intranet_prava.ma_pristup_ucetarna(vsechna_prava)
 
     def _nastav(klic, hodnota):
         app.storage.user[klic] = hodnota
@@ -2281,6 +2283,10 @@ def vykresli_analyticke(user_id: int, user_name: str, vsechna_prava: list):
             _hlavicka('Kontakty', lambda: _nastav(sekce_klic, None), 'Zpět na Analytické oddělení')
             intranet_kontakty_asm.vykresli(user_name)
             return
+        if sekce == 'ucetarna' and ucetarna:
+            _hlavicka('Účtárna', lambda: _nastav(sekce_klic, None), 'Zpět na Analytické oddělení')
+            intranet_ucetarna.vykresli(user_name)
+            return
         if sekce != 'bonusy':
             ui.label('Analytické oddělení').classes('text-3xl font-bold text-gray-800 mb-6')
             with ui.row().classes('w-full gap-8 flex-wrap pt-4'):
@@ -2288,6 +2294,8 @@ def vykresli_analyticke(user_id: int, user_name: str, vsechna_prava: list):
                 _dlazdice('📈', 'KPI', lambda: _nastav(sekce_klic, 'kpi'))
                 _dlazdice('📇', 'Kontakty', lambda: _nastav(sekce_klic, 'kontakty'))
                 _dlazdice('⬆️', 'Import', lambda: _nastav(sekce_klic, 'import'))
+                if ucetarna:
+                    _dlazdice('🧾', 'Účtárna', lambda: _nastav(sekce_klic, 'ucetarna'))
             return
         sel = app.storage.user.get(pobocka_klic)
         if sel not in POBOCKY:
