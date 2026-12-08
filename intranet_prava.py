@@ -306,7 +306,7 @@ for _k in ZALISTOVACI_KODY:
 _VSTUPENKY_POD = 'Vstupenky Veletrh'
 ZAKLADNI_PRAVA.update({
     'vstupenky_zadatel':  {'kategorie': 'Modul Formuláře ASM', 'podskupina': _VSTUPENKY_POD, 'nazev': 'Žadatel Vstupenek', 'popis': 'Může žádat o vstupenky na veletrh JIP pro zákazníky své pobočky (IČO mimo pobočku nelze zadat). Vidí jen své žádosti a jejich stav.', 'ikona': 'confirmation_number'},
-    'vstupenky_kontrola': {'kategorie': 'Modul Formuláře ASM', 'podskupina': _VSTUPENKY_POD, 'nazev': 'Kontrola Vstupenek', 'popis': 'Vidí sekci „Žádosti o vstupenky“ — všechny žádosti, schvaluje je nebo zamítá. Chodí mu e-mail o každé nové žádosti.', 'ikona': 'fact_check'},
+    'vstupenky_kontrola': {'kategorie': 'Modul Formuláře ASM', 'podskupina': _VSTUPENKY_POD, 'nazev': 'Kontrola Vstupenek', 'popis': 'Vidí sekci „Žádosti o vstupenky“ — všechny žádosti, schvaluje je nebo zamítá, označuje zpracované a exportuje je do Excelu. Chodí mu e-mail o každé nové žádosti.', 'ikona': 'fact_check'},
 })
 # Přepínač podsekcí se ve správě uživatelů ukáže až od dvou podskupin a práva bez
 # podskupiny se zobrazují v každé — ostatní práva ASM proto patří do „Formuláře".
