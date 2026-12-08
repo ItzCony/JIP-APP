@@ -249,6 +249,7 @@ ZAKLADNI_PRAVA = {
     'plantour_ctenar':   {'kategorie': 'Modul ASM Plantour', 'nazev': 'Čtenář',   'popis': 'Vidí data všech ASM, nic nenahrává.', 'ikona': 'visibility'},
 
     'analyticke_oddeleni': {'kategorie': 'Modul Analytické oddělení', 'nazev': 'Analytické Oddělení', 'popis': 'Vidí dlaždici Analytické oddělení na přehledu a má v ní plný přístup: Pobočkové bonusy všech poboček — podkladová tabulka, import, zpracování dat, výpočet a stahování bonusů.', 'ikona': 'analytics'},
+    'analyticke_ucetarna': {'kategorie': 'Modul Analytické oddělení', 'nazev': 'Účtárna', 'popis': 'V Analytickém oddělení vidí dlaždici Účtárna (měsíční evidence dokumentů předaných na účetní oddělení) a může ji upravovat. Do Analytického oddělení potřebuje i právo Analytické Oddělení.', 'ikona': 'receipt_long'},
 
     # Rezervace ind. schůzky s vedoucími — schůzka je vždy společná, kdo má právo
     # `schuzky_vedouci`, tomu žádost přijde a odklikne si účast (nic se nehardcoduje).
@@ -379,6 +380,15 @@ def ma_pristup_analyticke(prava) -> bool:
     """Analytické oddělení: superadmin nebo právo „Analytické Oddělení" (plný přístup)."""
     prava = prava or ()
     return 'vse' in prava or ANALYTICKE_PRAVO in prava
+
+
+UCETARNA_PRAVO = 'analyticke_ucetarna'
+
+
+def ma_pristup_ucetarna(prava) -> bool:
+    """Dlaždice Účtárna v Analytickém oddělení: superadmin nebo právo „Účtárna"."""
+    prava = prava or ()
+    return 'vse' in prava or UCETARNA_PRAVO in prava
 
 
 def ma_pristup_import(prava) -> bool:

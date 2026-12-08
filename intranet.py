@@ -29,6 +29,7 @@ import intranet_lupa
 import intranet_nos
 import intranet_plantour
 import intranet_bonusy_ao
+import intranet_ucetarna
 import intranet_gastrokurzy
 import intranet_monitory
 import intranet_zalistovaci
@@ -504,6 +505,7 @@ async def vykresli_kompletni_intranet(client: Client, aktivni_tab='prehled'):
     # Modul Manuály se kreslí lazy až po připojení klienta — tam už hlavička
     # stránky nejde měnit (NiceGUI 3.8 na ostrém styl zahodí). Vložíme ji tady.
     intranet_manualy.vloz_css()
+    intranet_ucetarna.vloz_css()       # Účtárna (AO) — taky se kreslí lazy
 
     # Přidáme preloader ihned do initial HTML — jestliže je uživatel přihlášený,
     # browser dostane spinner ještě před tím, než se navázaným WebSocketem dokreslí UI.
