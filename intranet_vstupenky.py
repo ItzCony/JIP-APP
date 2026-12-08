@@ -4,7 +4,9 @@
 dodací (K.) údaje, prodejní kanál a typ plátce, z Lupy na obchod obrat za
 dostupné měsíce roku ROK_OBRATU (vypnutá Lupa → pole šedé). Odeslaná žádost jde
 Kontrole vstupenek (e-mail s odkazem přímo na žádost), ta ji schválí, nebo
-zamítne — žadateli pak přijde e-mail s výsledkem. Žadatel vidí jen své žádosti.
+zamítne — žadateli pak přijde e-mail s výsledkem. Schválenou žádost Kontrola po
+vyřízení označí jako zpracovanou (bez e-mailu); seznam Kontroly jde exportovat do
+Excelu. Žadatel vidí jen své žádosti.
 
 Práva: vstupenky_zadatel, vstupenky_kontrola (+ 'vse').
 Hlavní administrátor (iduser=1) vidí všechny žádosti a smí je trvale smazat.
@@ -12,6 +14,8 @@ Hlavní administrátor (iduser=1) vidí všechny žádosti a smí je trvale smaz
 from __future__ import annotations
 
 import asyncio
+import datetime
+import io
 
 from nicegui import app, background_tasks, ui
 
@@ -29,6 +33,7 @@ VAROVANI_POBOCKA = 'Zadané IČO neodpovídá Vaší pobočce'
 _STAVY = {
     'ceka':      ('Čeká na kontrolu', 'orange'),
     'schvaleno': ('Schváleno', 'green'),
+    'zpracovano': ('Zpracováno', 'blue'),
     'zamitnuto': ('Zamítnuto', 'red'),
 }
 
@@ -86,10 +91,19 @@ def inicializace_db():
                 rozhodl_jmeno VARCHAR(255),
                 rozhodnuto DATETIME NULL,
                 duvod VARCHAR(1000),
+                zpracoval_jmeno VARCHAR(255),
+                zpracovano DATETIME NULL,
                 INDEX idx_zadatel (zadatel_id),
                 INDEX idx_stav (stav)
             ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
         """)
+        # Migrace: stav „zpracováno" (tabulka vytvořená před jeho zavedením).
+        for col, typ in (('zpracoval_jmeno', 'VARCHAR(255)'), ('zpracovano', 'DATETIME NULL')):
+            cur.execute("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE "
+                        "TABLE_SCHEMA=DATABASE() AND TABLE_NAME='asm_vstupenky' AND "
+                        "COLUMN_NAME=%s", (col,))
+            if cur.fetchone()[0] == 0:
+                cur.execute(f'ALTER TABLE asm_vstupenky ADD COLUMN {col} {typ}')
         conn.commit()
         cur.close()
         _DB_HOTOVO = True
@@ -243,6 +257,55 @@ def rozhodni(zid, schvalit, kdo, duvod='') -> bool:
                 "duvod=%s WHERE id=%s AND stav='ceka'",
                 ('schvaleno' if schvalit else 'zamitnuto', kdo, duvod or None, zid))
     return n == 1
+
+
+def zpracuj(zid, kdo) -> bool:
+    """Schválenou žádost označí jako zpracovanou. False = není (už) ve stavu schváleno."""
+    _, n = _sql("UPDATE asm_vstupenky SET stav='zpracovano', zpracoval_jmeno=%s, "
+                "zpracovano=NOW() WHERE id=%s AND stav='schvaleno'", (kdo, zid))
+    return n == 1
+
+
+_EXPORT_SLOUPCE = (
+    ('id', 'Č. žádosti'), ('stav', 'Stav'), ('zadano', 'Zadáno'), ('zadatel_jmeno', 'Žadatel'),
+    ('ico', 'IČO'), ('jmeno', 'Jméno'), ('k_jmeno', 'K Jméno'), ('k_ulice', 'K Ulice'),
+    ('k_mesto', 'K Město'), ('k_psc', 'K PSČ'), ('prodejni_kanal', 'Prodejní kanál'),
+    ('prodejni_kanal_popis', 'Prodejní kanál – popis'), ('typ_platice', 'Typ plátce'),
+    ('obrat_kc', f'Obrat {ROK_OBRATU} (Kč)'), ('obrat_mesice', 'Obrat – měsíce'),
+    ('pocet', 'Počet vstupenek'), ('poznamka', 'Poznámka'), ('rozhodl_jmeno', 'Rozhodl(a)'),
+    ('rozhodnuto', 'Rozhodnuto'), ('duvod', 'Důvod zamítnutí'),
+    ('zpracoval_jmeno', 'Zpracoval(a)'), ('zpracovano', 'Zpracováno'))
+
+
+def export_xlsx(rows):
+    """Žádosti → .xlsx (bytes, název). Obrat nemaskuje — jen pro Kontrolu."""
+    import openpyxl
+    from openpyxl.styles import Font, PatternFill
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = 'Vstupenky'
+    for c, (_k, label) in enumerate(_EXPORT_SLOUPCE, start=1):
+        cell = ws.cell(row=1, column=c, value=label)
+        cell.font = Font(bold=True)
+        cell.fill = PatternFill('solid', fgColor='FCE4EC')
+        ws.column_dimensions[cell.column_letter].width = max(12, min(40, len(label) + 6))
+    for r, z in enumerate(rows, start=2):
+        for c, (k, _label) in enumerate(_EXPORT_SLOUPCE, start=1):
+            v = z.get(k)
+            if k == 'stav':
+                v = _STAVY.get(v, (v,))[0]
+            cell = ws.cell(row=r, column=c, value=v)
+            if isinstance(v, datetime.datetime):
+                cell.number_format = 'DD.MM.YYYY HH:MM'
+            elif k == 'obrat_kc':
+                cell.number_format = '#,##0'
+            elif k in ('ico', 'k_psc'):
+                cell.number_format = '@'
+    ws.freeze_panes = 'A2'
+    ws.auto_filter.ref = ws.dimensions
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue(), f'Vstupenky_veletrh_{datetime.date.today():%Y%m%d}.xlsx'
 
 
 # =========================================================
@@ -427,6 +490,9 @@ async def vykresli_vstupenky(user_id, user_name, vsechna_prava, deep_id=None):
                     .classes('text-sm text-gray-600')
                 if z.get('duvod'):
                     ui.label(f"Důvod: {z['duvod']}").classes('text-sm text-red-700')
+            if z['stav'] == 'zpracovano':
+                ui.label(f"Zpracoval(a): {z['zpracoval_jmeno']} · {_dt(z['zpracovano'])}") \
+                    .classes('text-sm text-gray-600')
 
             duvod_w = None
             if kontrola and z['stav'] == 'ceka':
@@ -445,6 +511,19 @@ async def vykresli_vstupenky(user_id, user_name, vsechna_prava, deep_id=None):
                         f"Vstupenky Veletrh: žádost č. {zid} ({z['ico']})")
                     ui.notify('Žádost schválena.' if schvalit else 'Žádost zamítnuta.',
                               type='positive' if schvalit else 'info')
+                dlg.close()
+                _seznam.refresh()
+
+            async def _zpracovat():
+                if not kontrola:   # pojistka i na serveru
+                    return
+                if await asyncio.to_thread(zpracuj, zid, user_name):
+                    intranet_logger.log_activity(
+                        user_name, 'Zpracování žádosti',
+                        f"Vstupenky Veletrh: žádost č. {zid} ({z['ico']})")
+                    ui.notify('Označeno jako zpracováno.', type='positive')
+                else:
+                    ui.notify('Žádost už není ve stavu Schváleno.', type='warning')
                 dlg.close()
                 _seznam.refresh()
 
@@ -487,6 +566,9 @@ async def vykresli_vstupenky(user_id, user_name, vsechna_prava, deep_id=None):
                               on_click=lambda: _rozhodni(False)).props('color=negative')
                     ui.button('Schválit', icon='check',
                               on_click=lambda: _rozhodni(True)).props('color=positive')
+                if kontrola and z['stav'] == 'schvaleno':
+                    ui.button('Zpracováno', icon='task_alt', on_click=_zpracovat) \
+                        .props('color=primary')
         dlg.on('hide', dlg.delete)
         dlg.open()
 
@@ -635,6 +717,18 @@ async def vykresli_vstupenky(user_id, user_name, vsechna_prava, deep_id=None):
         stav['strana'] = strana or 1   # změna sekce/filtru → zpět na 1. stránku
         _seznam.refresh()
 
+    async def _export():
+        """Export aktuálně filtrovaného seznamu Kontroly (všechny stránky)."""
+        if not kontrola:   # obrat se neexportuje maskovaný → jen Kontrola
+            return
+        rows = await asyncio.to_thread(nacti_zadosti, None, stav['filtr'])
+        if not rows:
+            ui.notify('Není co exportovat.', type='warning')
+            return
+        obsah, nazev = await asyncio.to_thread(export_xlsx, rows)
+        ui.download.content(obsah, nazev,
+                            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+
     @ui.refreshable
     async def _seznam():
         moje = stav['sekce'] == 'moje'
@@ -647,11 +741,15 @@ async def vykresli_vstupenky(user_id, user_name, vsechna_prava, deep_id=None):
                 ui.label('Moje žádosti' if moje else 'Žádosti o vstupenky') \
                     .classes('text-lg font-semibold text-gray-700')
             if not moje:
-                ui.toggle({'ceka': 'Čeká', 'schvaleno': 'Schválené',
-                           'zamitnuto': 'Zamítnuté', '': 'Vše'},
+                # Nezpracované = schválené, ještě neoznačené jako zpracované.
+                ui.toggle({'ceka': 'Čeká', 'schvaleno': 'Nezpracované',
+                           'zpracovano': 'Zpracované', 'zamitnuto': 'Zamítnuté', '': 'Vše'},
                           value=stav['filtr'], on_change=lambda e: _prepni(filtr=e.value)) \
                     .props('no-caps rounded unelevated')
             ui.space()
+            if not moje:
+                ui.button('Export do Excelu', icon='download', on_click=_export) \
+                    .props('outline no-caps')
             if zadatel:
                 ui.button('Nová žádost', icon='add', on_click=_nova) \
                     .props('color=pink no-caps unelevated')
@@ -667,7 +765,7 @@ async def vykresli_vstupenky(user_id, user_name, vsechna_prava, deep_id=None):
             return
         # Karty ve stylu Cenopřípadu: barevný okraj dle stavu, název, badge, meta, datum.
         okraje = {'ceka': 'border-orange-400', 'schvaleno': 'border-green-400',
-                  'zamitnuto': 'border-red-400'}
+                  'zpracovano': 'border-blue-400', 'zamitnuto': 'border-red-400'}
         stran = (len(rows) + NA_STRANU - 1) // NA_STRANU
         strana = min(max(stav['strana'], 1), stran)
         with ui.column().classes('w-full gap-2'):
