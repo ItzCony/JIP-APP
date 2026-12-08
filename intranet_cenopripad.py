@@ -5308,8 +5308,12 @@ def _seznam_pripadu(typ, user_id, user_name, prava, vsechny, _nacti_vsechny, _st
         _prazdno()
         return
 
-    flt = {"nazev": "", "zadavatel": "", "stav": "", "od": "", "do": "", "platnost": ""}
-    strana = {"p": 1}   # stránkování seznamu (max PRIPADU_NA_STRANKU karet na stránku)
+    # Filtr a stránka v `app.storage.client` (per typ): přežijí `_refresh()` po akci
+    # (schválení apod.), který jinak celý pohled vytvoří znovu s výchozím filtrem.
+    flt = app.storage.client.setdefault(f"_cenopripad_flt_{typ}", {
+        "nazev": "", "zadavatel": "", "stav": "", "od": "", "do": "", "platnost": ""})
+    # stránkování seznamu (max PRIPADU_NA_STRANKU karet na stránku)
+    strana = app.storage.client.setdefault(f"_cenopripad_strana_{typ}", {"p": 1})
 
     def _volby():
         """Volby filtrů žadatel / stav z aktuálních `vsechny` (přepínač pobočky je mění)."""
@@ -5393,21 +5397,24 @@ def _seznam_pripadu(typ, user_id, user_name, prava, vsechny, _nacti_vsechny, _st
     # flex-nowrap = filtry zůstanou v jedné rovině (jinak se „platnost" zalomí na další
     # řádek); šířky zmenšené tak, aby se vše vešlo do max-w-5xl.
     with ui.row().classes("w-full gap-2 flex-nowrap items-end max-w-5xl mb-2"):
-        ui.input("Název / číslo", on_change=lambda e: _zmen("nazev", e)) \
+        ui.input("Název / číslo", value=flt["nazev"], on_change=lambda e: _zmen("nazev", e)) \
             .props("outlined dense clearable").classes("w-40")
         zad, stav = _volby()
-        sel_zad = ui.select(zad, value="", on_change=lambda e: _zmen("zadavatel", e)) \
+        for klic, volby in (("zadavatel", zad), ("stav", stav)):
+            if flt[klic] not in volby:   # uložená volba po změně dat zmizela
+                flt[klic] = ""
+        sel_zad = ui.select(zad, value=flt["zadavatel"], on_change=lambda e: _zmen("zadavatel", e)) \
             .props("outlined dense").classes("w-40")
-        sel_stav = ui.select(stav, value="", on_change=lambda e: _zmen("stav", e)) \
+        sel_stav = ui.select(stav, value=flt["stav"], on_change=lambda e: _zmen("stav", e)) \
             .props("outlined dense").classes("w-40")
-        ui.input("Od", on_change=lambda e: _zmen("od", e)) \
+        ui.input("Od", value=flt["od"], on_change=lambda e: _zmen("od", e)) \
             .props("outlined dense type=date").classes("w-40")
-        ui.input("Do", on_change=lambda e: _zmen("do", e)) \
+        ui.input("Do", value=flt["do"], on_change=lambda e: _zmen("do", e)) \
             .props("outlined dense type=date").classes("w-40")
         if typ == "porovnani":   # IND: filtr dle platnosti „do" (archiv = po platnosti)
             # ml-auto = odsazení doprava (zarovná „platnost" k pravému okraji řádku)
             ui.select({"": "— platnost —", "platne": "Platné (neprošlé)",
-                       "archiv": "Archiv (po platnosti)"}, value="",
+                       "archiv": "Archiv (po platnosti)"}, value=flt["platnost"],
                       on_change=lambda e: _zmen("platnost", e)) \
                 .props("outlined dense").classes("w-44 ml-auto")
             # Volitelný filtr „Zadání z pobočky" — jen když uživatel pobočku má; zužuje seznam
@@ -8323,8 +8330,11 @@ def _oprava_sekce_seznam(user_id, prava):
     for p in zadosti:
         if p.get("kontrola_chyb") is None:
             p["kontrola_chyb"] = _oprava_dopln_kontrolu(p["id"])
-    flt = {"nazev": "", "zadavatel": "", "stav": "", "od": "", "do": ""}   # viz `_filtruj`
-    strana = {"p": 1}   # stránkování stejně jako u ind. cen (max PRIPADU_NA_STRANKU karet)
+    # Filtr (viz `_filtruj`) a stránka v `app.storage.client`: přežijí `_refresh()` po akci.
+    flt = app.storage.client.setdefault("_cenopripad_flt_oprava", {
+        "nazev": "", "zadavatel": "", "stav": "", "od": "", "do": ""})
+    # stránkování stejně jako u ind. cen (max PRIPADU_NA_STRANKU karet)
+    strana = app.storage.client.setdefault("_cenopripad_strana_oprava", {"p": 1})
     vidi_detail = _vidi_op_typu("porovnani", prava)
 
     @ui.refreshable
@@ -8371,21 +8381,24 @@ def _oprava_sekce_seznam(user_id, prava):
         _seznam.refresh()
 
     stavy = {p["stav"] for p in zadosti}
+    zad = {"": "— žadatel —", **{z: z for z in sorted(
+        {p["zadavatel_jmeno"] for p in zadosti if p["zadavatel_jmeno"]})}}
+    # Stavy v pořadí workflow (jako `_OPRAVA_STAV_BADGE`), jen ty, které v seznamu jsou.
+    stav = {"": "— stav —", **{s: lbl for s, (lbl, _) in _OPRAVA_STAV_BADGE.items()
+                               if s in stavy}}
+    for klic, volby in (("zadavatel", zad), ("stav", stav)):
+        if flt[klic] not in volby:   # uložená volba po změně dat zmizela
+            flt[klic] = ""
     with ui.row().classes("w-full gap-2 flex-nowrap items-end mb-2"):
-        ui.input("Název / číslo", on_change=lambda e: _zmen("nazev", e)) \
+        ui.input("Název / číslo", value=flt["nazev"], on_change=lambda e: _zmen("nazev", e)) \
             .props("outlined dense clearable").classes("w-40")
-        ui.select({"": "— žadatel —", **{z: z for z in sorted(
-                      {p["zadavatel_jmeno"] for p in zadosti if p["zadavatel_jmeno"]})}},
-                  value="", on_change=lambda e: _zmen("zadavatel", e)) \
+        ui.select(zad, value=flt["zadavatel"], on_change=lambda e: _zmen("zadavatel", e)) \
             .props("outlined dense").classes("w-40")
-        # Stavy v pořadí workflow (jako `_OPRAVA_STAV_BADGE`), jen ty, které v seznamu jsou.
-        ui.select({"": "— stav —", **{s: lbl for s, (lbl, _) in _OPRAVA_STAV_BADGE.items()
-                                     if s in stavy}},
-                  value="", on_change=lambda e: _zmen("stav", e)) \
+        ui.select(stav, value=flt["stav"], on_change=lambda e: _zmen("stav", e)) \
             .props("outlined dense").classes("w-44")
-        ui.input("Od", on_change=lambda e: _zmen("od", e)) \
+        ui.input("Od", value=flt["od"], on_change=lambda e: _zmen("od", e)) \
             .props("outlined dense type=date").classes("w-40")
-        ui.input("Do", on_change=lambda e: _zmen("do", e)) \
+        ui.input("Do", value=flt["do"], on_change=lambda e: _zmen("do", e)) \
             .props("outlined dense type=date").classes("w-40")
     _seznam()
 
