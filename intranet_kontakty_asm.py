@@ -1,4 +1,4 @@
-"""Analytické oddělení → Kontakty Nákupčí.
+"""Analytické oddělení → Kontakty.
 
 Živý náhled dvou XLSX souborů s kontakty (seznam vedoucích poboček a ASM,
 číselník nákupčích podle sortimentu). Soubory leží ve složce KontaktyASM/ vedle
@@ -55,6 +55,7 @@ MAX_RADKU = 2000                            # pojistka proti obřím listům v n
 DLOUHY_TEXT = 40                            # osamocený text v řádku od této délky = poznámka
 ZALOMIT_OD = 24                             # sloupec s texty od této délky se smí zalomit
 MIN_OBRAZEK = (320, 200)                    # menší obrázky (loga, ikony) se vynechají [px]
+SAMOSTATNE_KONTAKTY = {SOUBORY[1][0]}       # telefon a e-mail tu zůstanou ve vlastních sloupcích vedle jména
 
 _cache: dict[str, tuple[float, list[tuple[str, str, dict]]]] = {}   # cesta → (mtime, [(list, html, popis)])
 _cache_zamek = threading.Lock()
@@ -282,7 +283,7 @@ class _Bunka:
     pismo: str | None       # 'RRGGBB' barvy písma
 
 
-def _html_listu(ws, paleta: list[str]) -> tuple[str, dict]:
+def _html_listu(ws, paleta: list[str], pripojit_kontakty: bool = True) -> tuple[str, dict]:
     """(html náhledu, popis pro editor řádků — viz _popis_listu)."""
     # ── rozměry, skryté sloupce a řádky
     skryte_sl: set[int] = set()
@@ -434,8 +435,8 @@ def _html_listu(ws, paleta: list[str]) -> tuple[str, dict]:
     zobrazene: list[int] = []
     for c in datove:
         zakl = zobrazene[-1] if zobrazene else None
-        if (c in emaily or c in telefony) and zakl is not None and zakl != poradi_sl \
-                and zakl not in zvlastni:
+        if pripojit_kontakty and (c in emaily or c in telefony) and zakl is not None \
+                and zakl != poradi_sl and zakl not in zvlastni:
             pripojeno.setdefault(zakl, []).append(c)
         else:
             zobrazene.append(c)
@@ -642,7 +643,8 @@ def _nacti(cesta: str) -> list[tuple[str, str, dict]]:
     wb = openpyxl.load_workbook(cesta, data_only=True)
     try:
         paleta = _paleta_motivu(wb)
-        listy = [(ws.title, *_html_listu(ws, paleta)) for ws in wb.worksheets
+        pripojit = os.path.basename(cesta) not in SAMOSTATNE_KONTAKTY
+        listy = [(ws.title, *_html_listu(ws, paleta, pripojit)) for ws in wb.worksheets
                  if ws.sheet_state == 'visible']
     finally:
         wb.close()

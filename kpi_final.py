@@ -137,7 +137,7 @@ def add_check(name, value, status):
 
 # --- KPI_SHELL: K Jméno 2 / SHELL ---
 SHELL_KEY = "SHELL"                                   # для какого файла из SPLIT_FILES
-KONTAKTY_MASK = "Kontaktn*daje*.xlsb"                # Kontaktní údaje ... .xlsb (берётся самый свежий по дате изменения)
+KONTAKTY_MASK = "*Změna OZ*.xlsb"                    # jen Změna OZ (K.jméno 2 ve sl. D) – VO má v D Město; берётся самый свежий
 KONTAKTY_DIRS = cfg_dirs("kontakty", (folder,))
 KONTAKTY_SHEET_START = "Kontaktni udaje"             # лист 'Kontaktní údaje k ...', иначе первый
 KONTAKTY_KEY, KONTAKTY_RET = 0, 3                    # $A:$D, 4-й столбец

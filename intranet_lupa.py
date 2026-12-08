@@ -3775,6 +3775,99 @@ def _tise(fn):
         pass
 
 
+def _slot_prubehu(kam, stav, cizi=False):
+    """Řádek s progress barem. Timer jen čte stav, který plní import thread."""
+    with kam:
+        radek_ui = ui.column().classes('w-full gap-1')
+    with radek_ui:
+        with ui.row().classes('w-full items-center justify-between gap-3'):
+            ui.label(stav['nazev']).classes('text-sm text-gray-700 truncate')
+            popis = ui.label('ve frontě…').classes('text-xs text-gray-500 '
+                                                   'whitespace-nowrap')
+        bar = ui.linear_progress(value=0, show_value=False, size='8px') \
+            .props('rounded instant-feedback color=indigo-7')
+
+    def tik():
+        if cizi and id(stav) not in _BEZICI_IMPORTY:
+            # Import z jiné relace doběhl — výsledek zná jeho vlastní záložka.
+            radek_ui.clear()
+            with radek_ui:
+                ui.label(f"✅ {stav['nazev']} — import na pozadí dokončen") \
+                    .classes('text-sm text-green-700')
+            timer.cancel()
+            return
+        celkem, hotovo = stav['celkem'], stav['hotovo']
+        if celkem:
+            # Poslední fáze (číselníky, souhrn) běží po dočtení řádků — bar
+            # by stál na 100 % a tvářil se zaseknutě. Držíme ho pod stropem.
+            bar.value = min(hotovo / celkem, 1.0) * 0.95
+            popis.text = f"{stav['faze']} · {bar.value:.0%}"
+        else:
+            bar.props('indeterminate')
+            popis.text = f"{stav['faze']}… {hotovo:,} řádků".replace(',', ' ')
+
+    timer = ui.timer(0.3, tik)
+    return radek_ui, timer
+
+
+def _odmitnuto(e):
+    # Bez toho zmizí soubor odmítnutý klientem (velikost, přípona) beze slova.
+    ui.notify(f'Soubor odmítnut (velikost / typ): {len(e.args or [])} ks — nahrajte znovu.',
+              type='negative', multi_line=True)
+
+
+def vykresli_import_karet(user_id, user_name):
+    """Karty zboží (číselník skupin) — bydlí v Analytickém oddělení → Import."""
+    import intranet_asm
+
+    ui.label('Karty zboží (číselník skupin)').classes('font-bold text-gray-700')
+    ui.label('Soubor „Karty k DD.MM.RRRR.xlsb" — hlavička na 5. řádku, data od 6. '
+             'Naplní skupiny zboží pro rozpad v Lupni obraty. '
+             'Nový soubor karty přepíše, nic nemaže.') \
+        .classes('text-xs text-gray-400 mb-2')
+
+    async def zpracuj_karty(e):
+        raw, nazev = await intranet_asm._precti_upload(e, up_karty, reset=False)
+        if raw is None:
+            return
+        stav = {'faze': 've frontě', 'hotovo': 0, 'celkem': None,
+                'nazev': nazev, 'asm': _KARTY_KLIC}
+        _BEZICI_IMPORTY[id(stav)] = stav
+        radek_ui, timer = _slot_prubehu(protokol, stav)
+        try:
+            async with _IMPORT_SEM, _zamek_asm(_KARTY_KLIC):
+                vysledek = await asyncio.to_thread(importuj_karty, raw, nazev, stav)
+        finally:
+            _BEZICI_IMPORTY.pop(id(stav), None)
+            _tise(timer.cancel)
+            _tise(radek_ui.clear)
+
+        if vysledek['chyba']:
+            def selhalo():
+                with radek_ui:
+                    ui.label(f"❌ {nazev}: {vysledek['chyba']}") \
+                        .classes('text-sm text-red-600')
+                ui.notify(f"{nazev}: {vysledek['chyba']}", type='negative')
+            _tise(selhalo)
+            return
+        zapis_log(user_id, user_name, 'import_karty', '', nazev, vysledek['radku'])
+
+        def hotovo():
+            with radek_ui:
+                ui.label(f"✅ {nazev} → {vysledek['radku']:,} karet zboží"
+                         .replace(',', ' ')).classes('text-sm text-green-700')
+        _tise(hotovo)
+
+    up_karty = ui.upload(on_upload=zpracuj_karty, on_rejected=_odmitnuto,
+                         auto_upload=True, max_file_size=120_000_000,
+                         label='Vybrat .xlsb s kartami zboží') \
+        .props('accept=.xlsb').classes('w-full max-w-2xl')
+    protokol = ui.column().classes('w-full max-w-2xl gap-2 mt-4')
+    for bezici in list(_BEZICI_IMPORTY.values()):     # import běží i po odchodu ze stránky
+        if bezici.get('asm') == _KARTY_KLIC:
+            _slot_prubehu(protokol, bezici, cizi=True)
+
+
 def _vykresli_import(user_id, user_name, vsechna_prava):
     import intranet_asm
 
@@ -3787,44 +3880,10 @@ def _vykresli_import(user_id, user_name, vsechna_prava):
 
     protokol = ui.column().classes('w-full max-w-2xl gap-2 mt-4')
 
-    def slot_prubehu(stav, cizi=False, kam=None):
-        """Řádek s progress barem. Timer jen čte stav, který plní import thread."""
-        with kam or protokol:
-            radek_ui = ui.column().classes('w-full gap-1')
-        with radek_ui:
-            with ui.row().classes('w-full items-center justify-between gap-3'):
-                ui.label(stav['nazev']).classes('text-sm text-gray-700 truncate')
-                popis = ui.label('ve frontě…').classes('text-xs text-gray-500 '
-                                                       'whitespace-nowrap')
-            bar = ui.linear_progress(value=0, show_value=False, size='8px') \
-                .props('rounded instant-feedback color=indigo-7')
-
-        def tik():
-            if cizi and id(stav) not in _BEZICI_IMPORTY:
-                # Import z jiné relace doběhl — výsledek zná jeho vlastní záložka.
-                radek_ui.clear()
-                with radek_ui:
-                    ui.label(f"✅ {stav['nazev']} — import na pozadí dokončen") \
-                        .classes('text-sm text-green-700')
-                timer.cancel()
-                return
-            celkem, hotovo = stav['celkem'], stav['hotovo']
-            if celkem:
-                # Poslední fáze (číselníky, souhrn) běží po dočtení řádků — bar
-                # by stál na 100 % a tvářil se zaseknutě. Držíme ho pod stropem.
-                bar.value = min(hotovo / celkem, 1.0) * 0.95
-                popis.text = f"{stav['faze']} · {bar.value:.0%}"
-            else:
-                bar.props('indeterminate')
-                popis.text = f"{stav['faze']}… {hotovo:,} řádků".replace(',', ' ')
-
-        timer = ui.timer(0.3, tik)
-        return radek_ui, timer
-
     # Import doběhne i po odchodu ze stránky — po návratu ukážeme, co jede dál.
     for bezici in list(_BEZICI_IMPORTY.values()):
-        if bezici.get('asm') != NAKUP_KLIC:      # GIST má vlastní protokol u svého uploadu
-            slot_prubehu(bezici, cizi=True)
+        if bezici.get('asm') not in (NAKUP_KLIC, _KARTY_KLIC):   # mají vlastní protokol u uploadu
+            _slot_prubehu(protokol, bezici, cizi=True)
 
     async def zpracuj(e):
         # reset=False: reset() abortuje ostatní běžící uploady z téže dávky
@@ -3838,7 +3897,7 @@ def _vykresli_import(user_id, user_name, vsechna_prava):
         stav = {'faze': 've frontě', 'hotovo': 0, 'celkem': None,
                 'nazev': nazev, 'asm': klic}
         _BEZICI_IMPORTY[id(stav)] = stav   # zámek filtrů + stopa pro ostatní relace
-        radek_ui, timer = slot_prubehu(stav)
+        radek_ui, timer = _slot_prubehu(protokol, stav)
         try:
             async with _IMPORT_SEM, zamek:
                 vysledek = await asyncio.to_thread(importuj_soubor, raw, nazev, stav)
@@ -3873,58 +3932,10 @@ def _vykresli_import(user_id, user_name, vsechna_prava):
             karta_nesparovane.refresh()
         _tise(hotovo)
 
-    def odmitnuto(e):
-        # Bez toho zmizí soubor odmítnutý klientem (velikost, přípona) beze slova.
-        ui.notify(f'Soubor odmítnut (velikost / typ): {len(e.args or [])} ks — nahrajte znovu.',
-                  type='negative', multi_line=True)
 
-    up = ui.upload(on_upload=zpracuj, on_rejected=odmitnuto, auto_upload=True, multiple=True,
+    up = ui.upload(on_upload=zpracuj, on_rejected=_odmitnuto, auto_upload=True, multiple=True,
                    max_file_size=120_000_000, label='Vybrat .xlsx (lze více najednou)') \
         .props('accept=.xlsx multiple').classes('w-full max-w-2xl')
-
-    ui.separator().classes('my-6 max-w-2xl')
-    ui.label('Karty zboží (číselník skupin)').classes('font-bold text-gray-700')
-    ui.label('Soubor „Karty k DD.MM.RRRR.xlsb" — hlavička na 5. řádku, data od 6. '
-             'Naplní skupiny zboží pro rozpad v Lupni obraty. '
-             'Nový soubor karty přepíše, nic nemaže.') \
-        .classes('text-xs text-gray-400 mb-2')
-
-    async def zpracuj_karty(e):
-        raw, nazev = await intranet_asm._precti_upload(e, up_karty, reset=False)
-        if raw is None:
-            return
-        stav = {'faze': 've frontě', 'hotovo': 0, 'celkem': None,
-                'nazev': nazev, 'asm': _KARTY_KLIC}
-        _BEZICI_IMPORTY[id(stav)] = stav
-        radek_ui, timer = slot_prubehu(stav)
-        try:
-            async with _IMPORT_SEM, _zamek_asm(_KARTY_KLIC):
-                vysledek = await asyncio.to_thread(importuj_karty, raw, nazev, stav)
-        finally:
-            _BEZICI_IMPORTY.pop(id(stav), None)
-            _tise(timer.cancel)
-            _tise(radek_ui.clear)
-
-        if vysledek['chyba']:
-            def selhalo():
-                with radek_ui:
-                    ui.label(f"❌ {nazev}: {vysledek['chyba']}") \
-                        .classes('text-sm text-red-600')
-                ui.notify(f"{nazev}: {vysledek['chyba']}", type='negative')
-            _tise(selhalo)
-            return
-        zapis_log(user_id, user_name, 'import_karty', '', nazev, vysledek['radku'])
-
-        def hotovo():
-            with radek_ui:
-                ui.label(f"✅ {nazev} → {vysledek['radku']:,} karet zboží"
-                         .replace(',', ' ')).classes('text-sm text-green-700')
-        _tise(hotovo)
-
-    up_karty = ui.upload(on_upload=zpracuj_karty, on_rejected=odmitnuto,
-                         auto_upload=True, max_file_size=120_000_000,
-                         label='Vybrat .xlsb s kartami zboží') \
-        .props('accept=.xlsb').classes('w-full max-w-2xl')
 
     # ── Lupou na nákup: GIST odběrů — jeden soubor, přepíše jen měsíce, které obsahuje
     ui.separator().classes('my-6 max-w-2xl')
@@ -3943,7 +3954,7 @@ def _vykresli_import(user_id, user_name, vsechna_prava):
         stav = {'faze': 've frontě', 'hotovo': 0, 'celkem': None,
                 'nazev': nazev, 'asm': NAKUP_KLIC}
         _BEZICI_IMPORTY[id(stav)] = stav
-        radek_ui, timer = slot_prubehu(stav, kam=protokol_nakup)
+        radek_ui, timer = _slot_prubehu(protokol_nakup, stav)
         try:
             async with _IMPORT_SEM, _zamek_asm(NAKUP_KLIC):
                 vysledek = await asyncio.to_thread(importuj_nakup, raw, nazev, stav, user_name)
@@ -3977,9 +3988,9 @@ def _vykresli_import(user_id, user_name, vsechna_prava):
     protokol_nakup = ui.column().classes('w-full max-w-2xl gap-2 mb-2')
     for bezici in list(_BEZICI_IMPORTY.values()):
         if bezici.get('asm') == NAKUP_KLIC:
-            slot_prubehu(bezici, cizi=True, kam=protokol_nakup)
+            _slot_prubehu(protokol_nakup, bezici, cizi=True)
 
-    up_nakup = ui.upload(on_upload=zpracuj_nakup, on_rejected=odmitnuto, auto_upload=True,
+    up_nakup = ui.upload(on_upload=zpracuj_nakup, on_rejected=_odmitnuto, auto_upload=True,
                          max_file_size=120_000_000, label='Vybrat GIST .xlsx (Lupou na nákup)') \
         .props('accept=.xlsx').classes('w-full max-w-2xl')
 

@@ -218,9 +218,9 @@ ZAKLADNI_PRAVA = {
 
     'asm_zadatel':            {'kategorie': 'Modul Formuláře ASM', 'nazev': 'Žadatel',            'popis': 'ASM / vedoucí poboček. Zakládá a vyplňuje formulář „Změna zákazníků na OZ/ASM“, vidí jen své případy a jejich stavy.', 'ikona': 'edit_note'},
     'asm_office':             {'kategorie': 'Modul Formuláře ASM', 'nazev': 'Office obchod',       'popis': 'Vidí celou frontu, případy zpracovává, vrací k opravě nebo postupuje správci, uzavírá.', 'ikona': 'task_alt'},
-    'asm_spravce':            {'kategorie': 'Modul Formuláře ASM', 'nazev': 'Správce obchod',      'popis': 'Finální arbitr při sporech. Vidí celou frontu, postoupené případy schvaluje nebo zamítá. Má i přístup k dlaždici „Data“.', 'ikona': 'local_police'},
+    'asm_spravce':            {'kategorie': 'Modul Formuláře ASM', 'nazev': 'Správce obchod',      'popis': 'Finální arbitr při sporech. Vidí celou frontu, postoupené případy schvaluje nebo zamítá.', 'ikona': 'local_police'},
     'asm_spravce_bez_emailu': {'kategorie': 'Modul Formuláře ASM', 'nazev': 'Správce obchod - Bez emailu', 'popis': 'Stejná práva jako Správce obchod, ale NECHODÍ mu e-mailové notifikace z modulu Formuláře ASM.', 'ikona': 'local_police'},
-    'asm_vkladatel':          {'kategorie': 'Modul Formuláře ASM', 'nazev': 'Vkladatel dat',       'popis': 'AO. Smí pouze nahrávat číselníky v dlaždici „Data“ (Dealer + Kontaktní údaje VO). Nevidí žádné případy.', 'ikona': 'upload'},
+    'asm_vkladatel':          {'kategorie': 'Modul Formuláře ASM', 'nazev': 'Vkladatel dat',       'popis': 'AO. Smí pouze nahrávat číselníky ASM (Dealer, Kontaktní údaje VO a Změna OZ, GIST obrat) v Analytickém oddělení → Import. Nevidí žádné případy.', 'ikona': 'upload'},
     'asm_oz_zadatel':         {'kategorie': 'Modul Formuláře ASM', 'nazev': 'Nový OZ - Žadatel',   'popis': 'Zakládá formulář „Nový OZ / Změna OZ". Vidí a doplňuje jen záznamy svých poboček.', 'ikona': 'person_add'},
     'asm_oz_prijemce':        {'kategorie': 'Modul Formuláře ASM', 'nazev': 'Nový OZ - Příjemce',  'popis': 'Chodí mu e-mail o novém formuláři OZ. Vidí celý přehled včetně příloh a exportu, needituje.', 'ikona': 'mark_email_read'},
     'asm_oz_analytik':        {'kategorie': 'Modul Formuláře ASM', 'nazev': 'Nový OZ - Analytik',  'popis': 'Import XLSX, kontrola proti kartám (Dealer), editace všech záznamů a doplňování údajů.', 'ikona': 'analytics'},
@@ -232,7 +232,7 @@ ZAKLADNI_PRAVA = {
     # ASM se páruje s uživatelem podle příjmení, vedoucí vidí ASM svého oddělení
     # (právo hlavni_vedouci_{oddělení}). Zde jsou jen role nad rámec toho.
     'lupa_extra':     {'kategorie': 'Modul Lupopřípad', 'nazev': 'Extra čtenář',  'popis': 'Vidí data všech ASM a smí vkládat komentáře k jejich poznámkám. Nemůže nahrávat data.', 'ikona': 'visibility'},
-    'lupa_vkladatel': {'kategorie': 'Modul Lupopřípad', 'nazev': 'Vkladatel dat', 'popis': 'Smí nahrávat soubory GIST prodejů (dávkově) i data GIST pro Lupou na nákup. Nevidí data ASM, ke kterým nemá přístup jinou cestou.', 'ikona': 'upload'},
+    'lupa_vkladatel': {'kategorie': 'Modul Lupopřípad', 'nazev': 'Vkladatel dat', 'popis': 'Smí nahrávat soubory GIST prodejů (dávkově) i data GIST pro Lupou na nákup; karty zboží v Analytickém oddělení → Import. Nevidí data ASM, ke kterým nemá přístup jinou cestou.', 'ikona': 'upload'},
     'lupa_admin':     {'kategorie': 'Modul Lupopřípad', 'nazev': 'Správce',       'popis': 'Plná práva k modulu: všechna ASM, import, komentáře, audit výjezdů.', 'ikona': 'local_police'},
 
     # NOS — které OZ vidí ASM a vedoucí pobočky, určuje přiřazení ASM v dlaždici
@@ -350,7 +350,8 @@ ZAKLADNI_PRAVA.update({
     'lupa_export_ctenar': {
         'kategorie': 'Modul Lupopřípad', 'podskupina': LUPA_EXPORT_POD, 'nazev': 'Čtenář (top vedení)',
         'popis': 'Export dat zákazníkům: vidí všechny řádky všech ASM včetně historie, '
-                 'nic nezadává, neupravuje ani nemaže.',
+                 'nic nezadává ani neupravuje; nastavení může nevratně zamítnout. '
+                 'Poslední den v měsíci dostává e-mailem přehled nastavených exportů.',
         'ikona': 'visibility'},
     'lupa_export_vedouci': {
         'kategorie': 'Modul Lupopřípad', 'podskupina': LUPA_EXPORT_POD, 'nazev': 'Vedoucí pobočky',
@@ -378,6 +379,13 @@ def ma_pristup_analyticke(prava) -> bool:
     """Analytické oddělení: superadmin nebo právo „Analytické Oddělení" (plný přístup)."""
     prava = prava or ()
     return 'vse' in prava or ANALYTICKE_PRAVO in prava
+
+
+def ma_pristup_import(prava) -> bool:
+    """Dlaždice Import v Analytickém oddělení: AO + vkladatelé (jinak do AO nesmí)."""
+    prava = prava or ()
+    return (ma_pristup_analyticke(prava)
+            or 'asm_vkladatel' in prava or 'lupa_vkladatel' in prava)
 
 
 # Práva kategorie „Administrace portálu" — nikdy se nepřidělují přes UI ani

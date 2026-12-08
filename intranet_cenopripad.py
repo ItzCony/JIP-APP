@@ -5434,37 +5434,53 @@ _LETAKY_PRAVIDLA = {
     "nc3_anc":        [(">", 0, "blue"), ("<", 0, "red")],
     "nc_anc":         [(">", 0.01, "red"), ("<", -0.25, "orange")],
     "rozdil_korekce": [(">", 0.03, "yellow"), ("<", -0.03, "orange")],
-    "akcni_prirazka": [],   # bez zvýraznění (dle zadání „nic")
-}
-# Finální sestava má vlastní podmíněné formátování (přebírá se z Excelu 1:1).
-# Sloupce, které tu nejsou, se řídí pravidly Kontrolní sestavy.
-_LETAKY_PRAVIDLA_FINAL = {
-    # NC3-ANC: přesně 0 = zeleně, pokles pod −1 % = červeně. Mezi tím (a nad 0) bez barvy.
-    "nc3_anc": [("=", 0, "green"), ("<", -0.01, "excel_red")],
-    # NC/ANC („Sleva NC"): sleva hlubší než 25 % = žlutě. Jinak nic — pravidlo
-    # kontrolní sestavy „> 1 % červeně" se do finální nepřenáší.
-    "nc_anc": [("<", -0.25, "amber")],
-    # Akční přirážka („Přír.%"): pod −3 % růžově, jinak každá záporná žlutě.
-    # Excel má prahy v procentních bodech (−3, 0), modul drží zlomek → −0,03.
-    # Pořadí je i priorita: intervaly se překrývají, první platné pravidlo vyhraje.
+    # Akční přirážka: pod −3 % růžově, jinak každá záporná žlutě (Excel: < −3, < 0).
+    # Excel má prahy v procentních bodech, modul drží zlomek → −0,03. Pořadí = priorita.
+    # Platí pro kontrolní i finální sestavu.
     "akcni_prirazka": [("<", -0.03, "magenta"), ("<", 0, "amber")],
-    # rozdíl korekce v % tu schválně není — nevyjmenované sloupce si drží
-    # formátování kontrolní sestavy.
+}
+# Finální sestava má vlastní podmíněné formátování — 1:1 podle finále (list POROV_IC):
+#   O  NC3-ANC  =ROUND(NC3−ANC;2)   > 0 světle modře, < −0,01 červeně
+#   Q  sleva NC =(ANC−NC)/NC        < −0,25 žlutě
+#   S  Přir.%                       < −3 růžově (zastavit), < 0 žlutě
+#   T  Akce s DPH                   < −0,01 červeně (viz _LETAKY_ZAPOR_*)
+# Pozor: NC3-ANC je u finální sestavy v Kč, ne v % (viz _letaky_nc3_kc).
+_LETAKY_PRAVIDLA_FINAL = {
+    "nc3_anc": [(">", 0, "excel_blue"), ("<", -0.01, "excel_red")],
+    "nc_anc": [("<", -0.25, "amber")],
+    # Excel má prahy v procentních bodech, modul drží zlomek → −0,03.
+    "akcni_prirazka": [("<", -0.03, "excel_magenta"), ("<", 0, "amber")],
+    # Finále rozdíl korekce nemá (ani sloupec Kalkulace) → bez barvy.
+    "rozdil_korekce": [],
 }
 _LETAKY_BARVA = {"red": "#dc2626", "blue": "#2563eb", "orange": "#ea580c",
                  "yellow": "#facc15", "purple": "#7c3aed",
-                 # odstíny z Excelu (podmíněné formátování „Označené sestavy")
-                 "green": "#c6efce", "excel_red": "#ffc7ce", "amber": "#ffc000",
-                 "magenta": "#ff00ff"}
+                 # odstíny z Excelu (podmíněné formátování „Označené sestavy" / finále);
+                 # excel_blue = motiv „Zvýraznění 5, světlejší 40 %" (5B9BD5 + tint 0,4)
+                 "green": "#c6efce", "excel_red": "#ff0000", "amber": "#ffc000",
+                 "magenta": "#ff00ff", "excel_magenta": "#ff66ff", "excel_blue": "#9dc3e6"}
 # barva písma na barevné výplni buňky (žlutá = tmavé písmo, ostatní = bílé)
 _LETAKY_TEXT = {"red": "#ffffff", "blue": "#ffffff", "orange": "#ffffff",
                 "yellow": "#1e293b", "purple": "#ffffff",
-                "green": "#006100", "excel_red": "#9c0006", "amber": "#000000",
-                "magenta": "#000000"}
+                "green": "#006100", "excel_red": "#000000", "amber": "#000000",
+                "magenta": "#000000", "excel_magenta": "#000000", "excel_blue": "#000000"}
 _LETAKY_BARVA_LABEL = {"red": "červené", "blue": "modré", "orange": "oranžové",
                        "yellow": "žluté", "purple": "fialové",
                        "green": "zelené", "excel_red": "červené", "amber": "žluté",
-                       "magenta": "růžové"}
+                       "magenta": "růžové", "excel_magenta": "růžové", "excel_blue": "modré"}
+
+
+def _letaky_round2(v):
+    """ROUND(v; 2) jako Excel: nejdřív 15 platných číslic (jako Excel), pak půlky od nuly.
+    Ověřeno na finále: 6,815 − 6,82 = −0,004999999999999893 → Excel 0 (ne −0,01);
+    2,675 → 2,68; −0,015 → −0,02."""
+    return float(Decimal(format(float(v), ".15g"))
+                 .quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)) + 0.0
+
+
+def _letaky_nc3_kc(druh):
+    """Finální sestava má NC3-ANC v Kč (finále: =ROUND(NC3−ANC;2)), kontrolní v %."""
+    return _letaky_druh(druh) == "finalni"
 
 
 def _letaky_pravidla(col, druh="kontrolni"):
@@ -5490,10 +5506,12 @@ _LETAKY_K2_ZAKAZ = ("-", "9", "0")                       # zakázané znaky v K2
 # Sloupce ze sjetiny, kde NULA = chyba (červená buňka), po kanálech.
 # VO: „Akční NC" (ANC, sloupec Q) + „Akční PC" (PC bez daně, sloupec T).
 # MO/SP: „Akční NC" (ANC, sloupec Q) + „Akční PC s DPH" (PC vč. DPH, sloupec U).
+# Soubor „Porovnání vybraných IC" (finále) má tytéž sloupce pod krátkými názvy:
+# ANC, PC-akce (bez DPH), Akce s DPH — proto oba názvy.
 _LETAKY_NULA_SLOUPCE = {
-    "VO": ("Akční NC", "Akční PC"),
-    "MO": ("Akční NC", "Akční PC s DPH"),
-    "SP": ("Akční NC", "Akční PC s DPH"),
+    "VO": ("Akční NC", "Akční PC", "ANC", "PC-akce"),
+    "MO": ("Akční NC", "Akční PC s DPH", "ANC", "Akce s DPH"),
+    "SP": ("Akční NC", "Akční PC s DPH", "ANC", "Akce s DPH"),
 }
 # Výplň nulových buněk = stejná světlá červená jako u chybného K2 (syté barvy z palety
 # _LETAKY_BARVA zůstávají vyhrazené dopočítaným sloupcům).
@@ -5501,7 +5519,7 @@ _LETAKY_NULA_FILL = "#fee2e2"
 _LETAKY_NULA_TEXT = "#b91c1c"
 
 # Finální sestava navíc hlídá zápornou cenu („Akce s DPH" < −0,01 Kč) — sytě červeně.
-_LETAKY_ZAPOR_SLOUPCE = ("Akční PC s DPH",)
+_LETAKY_ZAPOR_SLOUPCE = ("Akční PC s DPH", "Akce s DPH")
 _LETAKY_ZAPOR_PRAH = -0.01
 _LETAKY_ZAPOR_FILL = "#ff0000"
 _LETAKY_ZAPOR_TEXT = "#000000"
@@ -5622,9 +5640,10 @@ def _k2_chyba(k2, kanal):
 
 
 def _letaky_parse(raw_bytes, filename, kanal):
-    """dohody-karty_v_akci.(xls/xlsx) → (radky, pismena_sloupcu, chyba|None). Páruje sloupce
-    dle názvu v hlavičce (řádek s „Dodavatel" + „Kód"). Dopočítá pole a kontrolu K2 pro daný
-    kanál. `pismena_sloupcu` = {hlavička: písmeno sloupce v Excelu} pro zobrazení v tabulce."""
+    """dohody-karty_v_akci.(xls/xlsx) nebo finále „Porovnání vybraných IC" → (radky,
+    pismena_sloupcu, chyba|None). Páruje sloupce dle názvu v hlavičce (řádek s „Dodavatel"
+    / „Dod" + „Kód"; finále má krátké názvy NC, NC3, ANC, PC-akce, K2, KOEF). Dopočítá pole
+    a kontrolu K2 pro daný kanál. `pismena_sloupcu` = {hlavička: písmeno sloupce v Excelu}."""
     try:
         rows = _nacti_rows(raw_bytes, filename)
     except Exception as e:
@@ -5634,11 +5653,12 @@ def _letaky_parse(raw_bytes, filename, kanal):
     hdr_idx = None
     for i, row in enumerate(rows[:40]):
         norm = {_norm(c) for c in row if c is not None and str(c).strip()}
-        if "dodavatel" in norm and ("kód" in norm or "kod" in norm):
+        # „Dodavatel" = dohody-karty_v_akci, „Dod" = Porovnání vybraných IC (finále).
+        if ("dodavatel" in norm or "dod" in norm) and ("kód" in norm or "kod" in norm):
             hdr_idx = i
             break
     if hdr_idx is None:
-        return None, None, "Nenalezena hlavička (chybí sloupce „Dodavatel“ a „Kód“)."
+        return None, None, "Nenalezena hlavička (chybí sloupce „Dodavatel“/„Dod“ a „Kód“)."
     header = [str(c).strip() if c is not None else "" for c in rows[hdr_idx]]
     pismena = _letaky_pismena(header)
     _num = cp.parse_cislo
@@ -5653,12 +5673,25 @@ def _letaky_parse(raw_bytes, filename, kanal):
         kod = _k2_text(d.get("Kód") or d.get("Kod"))
         if not kod:
             continue
-        nc = _num(d.get("Aktuální NC"))
-        nc3 = _num(d.get("Aktuální NC3"))
-        anc = _num(d.get("Akční NC"))
-        anck = _num(d.get("Akční NCK"))
-        apc = _num(d.get("Akční PC"))
+
+        def _sl(*nazvy):
+            # První existující sloupec — dlouhý název (dohody-karty) / krátký (finále).
+            for n in nazvy:
+                if n in d:
+                    return d[n]
+            return None
+        nc = _num(_sl("Aktuální NC", "NC"))
+        nc3 = _num(_sl("Aktuální NC3", "NC3"))
+        anc = _num(_sl("Akční NC", "ANC"))
+        apc = _num(_sl("Akční PC", "PC-akce"))
         kal = _num(d.get("Kalkulace"))
+        if "Akční NCK" in d or "ANC" not in d:
+            anck = _num(d.get("Akční NCK"))
+        else:
+            # Finále nemá NCK: NCK = ANC × KOEF, KOEF 0/prázdný = bez korekce
+            # (ověřeno: Přir.% v souboru = PC-akce / (ANC × KOEF) − 1).
+            koef = _num(_sl("KOEF", "KOEF."))
+            anck = (anc * koef if koef else anc) if anc is not None else None
         k2 = _k2_text(d.get("Kód2") or d.get("K2"))
         # Vzorce ověřené proti „Označené sestavě":
         #   NC3-ANC = (NC3 − Akční NC) / NC3          (relativní, v %)
@@ -5682,6 +5715,10 @@ def _letaky_parse(raw_bytes, filename, kanal):
             "k2": k2,
             "k2_chyba": _k2_chyba(k2, kanal),
             "nc3_anc": nc3_anc,
+            # Finále: NC3-ANC v Kč = ROUND(NC3 − ANC; 2) (sloupec O). Ukládá se
+            # místo relativního NC3-ANC, když se nahrává finální sestava.
+            "nc3_anc_kc": _letaky_round2(nc3 - anc)
+            if (nc3 is not None and anc is not None) else None,
             "nc_anc": nc_anc,
             "rozdil_korekce": rozdil_korekce,
             "akcni_prirazka": akcni_prirazka,
@@ -5712,8 +5749,10 @@ def _letaky_uloz(kanal, radky, pismena, raw, nazev, zadavatel_id, zadavatel_jmen
         # Finální sestavy mají v čísle „F" (L00042 vs F00043) — sdílená číselná řada.
         cislo = f"{'F' if druh == 'finalni' else 'L'}{pid:05d}"
         cur.execute("UPDATE letaky_pripady SET cislo=%s WHERE id=%s", (cislo, pid))
+        # Finální sestava drží NC3-ANC v Kč (jako finále), kontrolní relativně.
+        nc3_klic = "nc3_anc_kc" if druh == "finalni" else "nc3_anc"
         davka = [(pid, i, r["dod"][:40], r["kod"][:40], r["k2"][:60],
-                  1 if r["k2_chyba"] else 0, r["nc3_anc"], r["nc_anc"],
+                  1 if r["k2_chyba"] else 0, r.get(nc3_klic), r["nc_anc"],
                   r["rozdil_korekce"], r["akcni_prirazka"],
                   json.dumps(r["data"], ensure_ascii=False, default=str))
                  for i, r in enumerate(radky, 1)]
@@ -5828,11 +5867,35 @@ def _letaky_radky(pid):
         cur.execute("SELECT * FROM letaky_radky WHERE pripad_id=%s ORDER BY poradi", (pid,))
         r = cur.fetchall()
         cur.close()
-        # Dod A–Z jako v Excelu (vzor „označená sestava“), v rámci dodavatele NC3-ANC vzestupně (prázdné na konec)
-        r.sort(key=lambda x: (_letaky_dodkey(x), x["nc3_anc"] is None, x["nc3_anc"] or 0.0))
+        # Dod A–Z jako v Excelu (vzor „označená sestava“), v rámci dodavatele NC3-ANC vzestupně (prázdné na konec).
+        # Řadí se vždy podle relativního NC3-ANC (jako kontrolní sestava) — i finální sestava,
+        # která má ve sloupci nc3_anc Kč, takže pořadí obou sestav je totožné.
+        for x in r:
+            x["_nc3_rel"] = _letaky_nc3_rel(x)
+        r.sort(key=lambda x: (_letaky_dodkey(x), x["_nc3_rel"] is None, x["_nc3_rel"] or 0.0))
         return r
     finally:
         conn.close()
+
+
+def _letaky_nc3_rel(r):
+    """Relativní NC3-ANC = (NC3 − Akční NC) / NC3 z původních hodnot řádku (data_json),
+    stejně jako `_letaky_parse` (NC3 = 0 → 0, chybějící vstup → None)."""
+    try:
+        d = json.loads(r.get("data_json") or "{}")
+    except Exception:
+        d = {}
+
+    def _sl(*nazvy):
+        for n in nazvy:
+            if n in d:
+                return d[n]
+        return None
+    nc3 = cp.parse_cislo(_sl("Aktuální NC3", "NC3"))
+    anc = cp.parse_cislo(_sl("Akční NC", "ANC"))
+    if nc3 is None or anc is None:
+        return None
+    return (nc3 - anc) / nc3 if nc3 else 0.0
 
 
 def _letaky_dodkey(r):
@@ -5993,7 +6056,11 @@ def _letaky_export_xlsx(pid):
         data_keys = list(json.loads(radky[0]["data_json"]).keys()) if radky[0].get("data_json") else []
     except Exception:
         data_keys = []
-    comp = [("nc3_anc", "NC3-ANC", "pct"), ("nc_anc", "NC/ANC", "pct"),
+    kanal = p.get("kanal")
+    druh = _letaky_druh(p.get("druh"))      # finální sestava barví jinak
+    nc3_kc = _letaky_nc3_kc(druh)           # finální: NC3-ANC v Kč
+    comp = [("nc3_anc", "NC3-ANC (Kč)" if nc3_kc else "NC3-ANC", "kc" if nc3_kc else "pct"),
+            ("nc_anc", "NC/ANC", "pct"),
             ("rozdil_korekce", "rozdíl korekce v %", "pct"), ("akcni_prirazka", "Akční přirážka", "pct")]
     headers = data_keys + [c[1] for c in comp]
 
@@ -6008,8 +6075,6 @@ def _letaky_export_xlsx(pid):
         c.font = bold
         c.alignment = Alignment(wrap_text=False)
     k2_col = next((j for j, h in enumerate(data_keys, 1) if h in ("Kód2", "K2")), None)
-    kanal = p.get("kanal")
-    druh = _letaky_druh(p.get("druh"))      # finální sestava barví jinak
 
     # Vstupní sloupce vzorců (stejné hlavičky jako v _letaky_parse) → písmeno sloupce.
     def _pis(*nazvy):
@@ -6017,11 +6082,16 @@ def _letaky_export_xlsx(pid):
             if n in data_keys:
                 return openpyxl.utils.get_column_letter(data_keys.index(n) + 1)
         return None
-    vstupy = {"nc": _pis("Aktuální NC"), "nc3": _pis("Aktuální NC3"),
-              "anc": _pis("Akční NC"), "anck": _pis("Akční NCK"),
-              "apc": _pis("Akční PC"), "kal": _pis("Kalkulace")}
+    # Dlouhé názvy = dohody-karty_v_akci, krátké = finále („Porovnání vybraných IC").
+    vstupy = {"nc": _pis("Aktuální NC", "NC"), "nc3": _pis("Aktuální NC3", "NC3"),
+              "anc": _pis("Akční NC", "ANC"), "anck": _pis("Akční NCK"),
+              "apc": _pis("Akční PC", "PC-akce"), "kal": _pis("Kalkulace"),
+              # Finále nemá NCK → NCK = ANC × KOEF (stejně jako _letaky_parse).
+              "koef": _pis("KOEF", "KOEF."),
+              "nck_z_anc": "ANC" in data_keys and "Akční NCK" not in data_keys}
     vstup_sl = {data_keys.index(h) + 1 for h in
-                ("Aktuální NC", "Aktuální NC3", "Akční NC", "Akční NCK", "Akční PC", "Kalkulace")
+                ("Aktuální NC", "Aktuální NC3", "Akční NC", "Akční NCK", "Akční PC", "Kalkulace",
+                 "NC", "NC3", "ANC", "PC-akce", "KOEF", "KOEF.")
                 + _letaky_hlidane_sloupce(kanal, druh)
                 if h in data_keys}
     comp_pis = {key: openpyxl.utils.get_column_letter(len(data_keys) + 1 + off)
@@ -6033,12 +6103,21 @@ def _letaky_export_xlsx(pid):
         v = vstupy
         if key == "nc3_anc" and v["nc3"] and v["anc"]:
             a, b = f"{v['nc3']}{i}", f"{v['anc']}{i}"
+            if nc3_kc:      # finále (sloupec O): =ROUND((NC3−ANC);2)
+                return f'=IF(OR(NOT(ISNUMBER({a})),NOT(ISNUMBER({b}))),"",ROUND({a}-{b},2))'
             return f'=IF(OR(NOT(ISNUMBER({a})),NOT(ISNUMBER({b}))),"",IF({a}=0,0,({a}-{b})/{a}))'
         if key == "nc_anc" and v["nc"] and v["anc"]:
             a, b = f"{v['nc']}{i}", f"{v['anc']}{i}"
             return f'=IF(OR(NOT(ISNUMBER({a})),NOT(ISNUMBER({b}))),"",IF({a}=0,0,{b}/{a}-1))'
-        if key == "akcni_prirazka" and v["apc"] and v["anck"]:
-            a, b = f"{v['apc']}{i}", f"{v['anck']}{i}"
+        if key == "akcni_prirazka" and v["apc"] and (v["anck"] or (v["nck_z_anc"] and v["anc"])):
+            a = f"{v['apc']}{i}"
+            if v["anck"]:
+                b = f"{v['anck']}{i}"
+            elif v["koef"]:
+                n, k = f"{v['anc']}{i}", f"{v['koef']}{i}"
+                b = f"({n}*IF(N({k})=0,1,{k}))"     # KOEF 0/prázdný = bez korekce
+            else:
+                b = f"{v['anc']}{i}"
             return f'=IF(OR(NOT(ISNUMBER({a})),NOT(ISNUMBER({b}))),"",IF({b}=0,0,{a}/{b}-1))'
         if key == "rozdil_korekce" and v["kal"] and v["apc"] and v["anck"]:
             a, k = f"{comp_pis['akcni_prirazka']}{i}", f"{v['kal']}{i}"
@@ -6390,14 +6469,16 @@ def _letaky_detail(pid, user_id, user_name, prava):
         data_keys = list(json.loads(radky[0]["data_json"]).keys()) if radky[0].get("data_json") else []
     except Exception:
         data_keys = []
-    # pořadí: nejdřív klíčové, pak zbytek
+    # pořadí: nejdřív klíčové, pak zbytek. Finále („Porovnání vybraných IC") má
+    # rozumné pořadí už v souboru — tam se nepřeskupuje.
     prvni = [k for k in ("Dodavatel", "Dodavatel popis", "Kód", "Balení", "Název",
                          "Kód2", "Aktuální NC", "Aktuální NC3", "Akční NC", "Akční NCK",
-                         "Akční PC") if k in data_keys]
+                         "Akční PC") if k in data_keys] if "Dodavatel" in data_keys else []
     zbytek = [k for k in data_keys if k not in prvni]
     poradi_klicu = prvni + zbytek
     _SLOUPCE = ["nc3_anc", "nc_anc", "rozdil_korekce", "akcni_prirazka"]
-    _LABEL = {"nc3_anc": "NC3-ANC", "nc_anc": "NC/ANC",
+    nc3_kc = _letaky_nc3_kc(druh)       # finální: NC3-ANC v Kč (jako finále)
+    _LABEL = {"nc3_anc": "NC3-ANC (Kč)" if nc3_kc else "NC3-ANC", "nc_anc": "NC/ANC",
               "rozdil_korekce": "rozdíl korekce", "akcni_prirazka": "Akční přirážka"}
 
     # cellStyle pro K2 (červené pozadí při chybě) a pro počítané sloupce (dle _bg/_fg).
@@ -6415,9 +6496,12 @@ def _letaky_detail(pid, user_id, user_name, prava):
                    if k in _letaky_hlidane_sloupce(kanal, druh)}
 
     # Číselné sloupce (ceny/množství) → zarovnat vpravo pro čitelnost.
-    _NUM_KEYS  = {"Aktuální NC", "Aktuální NC3", "Akční NC", "Akční NCK", "Akční PC", "Balení"}
+    _NUM_KEYS  = {"Aktuální NC", "Aktuální NC3", "Akční NC", "Akční NCK", "Akční PC", "Balení",
+                  # finále (krátké názvy)
+                  "Bal", "NC", "NC2", "NC3", "NC5", "NC4", "NC3-ANC", "ANC", "sleva NC",
+                  "PC-akce", "Přir.%", "Akce s DPH", "KOEF", "KOEF."}
     # Sloupce zobrazené zaokrouhleně na 2 desetinná místa (zdroj je vzorec → 8.1818…).
-    _DVE_MISTA_KEYS = {"Akční PC"}
+    _DVE_MISTA_KEYS = {"Akční PC", "PC-akce"}
     # Dlouhé textové sloupce → omezit šířku, plný text v tooltipu.
     _WIDE_KEYS = {"Název", "Dodavatel popis", "Dodavatel"}
 
@@ -6486,7 +6570,7 @@ def _letaky_detail(pid, user_id, user_name, prava):
         row = {"poradi": r["poradi"]}
         for i, k in enumerate(poradi_klicu):
             row[f"d_{i}"] = (_cell2 if k in _DVE_MISTA_KEYS else _cell)(dd.get(k))
-        row["nc3_anc"] = _pct(r.get("nc3_anc"))
+        row["nc3_anc"] = (_castka if nc3_kc else _pct)(r.get("nc3_anc"))
         row["nc_anc"] = _pct(r.get("nc_anc"))
         row["rozdil_korekce"] = _pct(r.get("rozdil_korekce")) if r.get("rozdil_korekce") is not None else "—"
         row["akcni_prirazka"] = _pct(r.get("akcni_prirazka"))

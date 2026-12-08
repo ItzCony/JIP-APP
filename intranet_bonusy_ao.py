@@ -17,6 +17,7 @@ import tempfile
 import unicodedata
 import zipfile
 from collections import Counter
+from decimal import ROUND_HALF_UP, Decimal
 from xml.sax.saxutils import escape
 
 import mysql.connector
@@ -139,9 +140,11 @@ def preved(typ: str, hodnota):
             return hodnota.date()
         if isinstance(hodnota, datetime.date):
             return hodnota
-        for fmt in ('%d.%m.%Y', '%Y-%m-%d', '%d.%m.%y', '%d/%m/%Y'):
+        # „1. 3. 2025" → „1.3.2025", „1/3/25" → „1.3.25"
+        txt = re.sub(r'\s+', '', str(hodnota)).replace('/', '.')
+        for fmt in ('%d.%m.%Y', '%Y-%m-%d', '%d.%m.%y'):
             try:
-                return datetime.datetime.strptime(str(hodnota).strip(), fmt).date()
+                return datetime.datetime.strptime(txt, fmt).date()
             except ValueError:
                 continue
         return None
@@ -149,20 +152,24 @@ def preved(typ: str, hodnota):
     if typ in ('cislo', 'procento'):
         if isinstance(hodnota, bool):
             return None
+        znak_proc = False
         if isinstance(hodnota, (int, float)):
             cislo = float(hodnota)
         else:
-            txt = re.sub(r'[^\d,.\-]', '', str(hodnota)).replace(',', '.')
-            if txt.count('.') > 1:            # 1.234.567 → oddělovač tisíců
+            znak_proc = '%' in str(hodnota)   # „0,5 %" je vždy procento, ne zlomek
+            txt = re.sub(r'[^\d,.\-]', '', str(hodnota))
+            if ',' in txt:                    # 1.234,56 → tečky jsou tisíce
+                txt = txt.replace('.', '').replace(',', '.')
+            elif txt.count('.') > 1:          # 1.234.567
                 txt = txt.replace('.', '')
             try:
                 cislo = float(txt)
             except ValueError:
                 return None
-            # ponytail: procento zadané jako „3" bereme jako 3 %, „0,03" jako zlomek.
-            # Hranice 1 = 100 %; vyšší bonus než 100 % neexistuje.
-            if typ == 'procento' and cislo > 1:
-                cislo /= 100.0
+        # ponytail: procento zadané jako 3 / „3" bereme jako 3 %, 0,03 jako zlomek.
+        # Hranice 1 = 100 %; vyšší bonus než 100 % neexistuje.
+        if typ == 'procento' and (cislo > 1 or znak_proc):
+            cislo /= 100.0
         return round(cislo, 6 if typ == 'procento' else 2)
 
     if typ == 'an':
@@ -260,14 +267,17 @@ def nacti_radky(pobocka: str) -> list[dict]:
         conn.close()
     for r in radky:
         for f in POLE:
-            v = r[f]
-            if _TYP[f] == 'datum':
-                r[f] = v.strftime('%d.%m.%Y') if v else ''
-            elif _TYP[f] in ('cislo', 'procento'):
-                r[f] = float(v) if v is not None else None
-            else:
-                r[f] = v or ''
+            r[f] = _do_gridu(f, r[f])
     return radky
+
+
+def _do_gridu(pole: str, v):
+    """Hodnota z DB (nebo z `preved`) → hodnota pro grid."""
+    if _TYP[pole] == 'datum':
+        return v.strftime('%d.%m.%Y') if v else ''
+    if _TYP[pole] in ('cislo', 'procento'):
+        return float(v) if v is not None else None
+    return v or ''
 
 
 def pridej_radek(pobocka: str, typ_bonusu: str | None = None) -> int:
@@ -292,20 +302,29 @@ def pridej_radek(pobocka: str, typ_bonusu: str | None = None) -> int:
         conn.close()
 
 
-def uloz_bunku(rid: int, pole: str, hodnota) -> None:
+def uloz_bunku(rid: int, pole: str, hodnota):
+    """Uloží buňku a vrátí převedenou hodnotu; při nepřevoditelném vstupu,
+    smazaném řádku nebo nedostupné DB vyhodí výjimku a nic nezmění."""
     if pole not in POLE:                       # název sloupce jde do SQL přímo
-        return
+        raise ValueError(f'neznámý sloupec {pole}')
+    v = preved(_TYP[pole], hodnota)
+    if v is None and str(hodnota or '').strip():
+        raise ValueError(f'„{hodnota}" není platná hodnota')
     conn = intranet_data.get_db_connection()
     if not conn:
-        return
+        raise RuntimeError('databáze není dostupná')
     try:
         cur = conn.cursor()
-        cur.execute(f'UPDATE {TABULKA} SET `{pole}`=%s WHERE id=%s',
-                    (preved(_TYP[pole], hodnota), rid))
+        cur.execute(f'UPDATE {TABULKA} SET `{pole}`=%s WHERE id=%s', (v, rid))
+        if cur.rowcount == 0:      # 0 i při stejné hodnotě → ověřit, že řádek ještě je
+            cur.execute(f'SELECT 1 FROM {TABULKA} WHERE id=%s', (rid,))
+            if cur.fetchone() is None:
+                raise LookupError('řádek mezitím smazal jiný uživatel – obnovte stránku')
         conn.commit()
         cur.close()
     finally:
         conn.close()
+    return v
 
 
 def smaz_radky(ids: list[int]) -> list[dict]:
@@ -410,7 +429,10 @@ def parsuj_excel(raw: bytes, list_nazev: str, pobocka: str) -> tuple[list[dict],
             zaznam = {f: None for f in POLE}
             for idx, pole in mapa.items():
                 if idx < len(radek):
-                    zaznam[pole] = preved(_TYP[pole], radek[idx])
+                    v = radek[idx]
+                    if pole.startswith('ico') and isinstance(v, (int, float)):
+                        v = f'{int(v):08d}'           # IČO jako číslo ztratí nuly
+                    zaznam[pole] = preved(_TYP[pole], v)
             zaznam['pobocka'] = zaznam.get('pobocka') or pobocka
             vysledek.append(zaznam)
         return vysledek, ''
@@ -451,6 +473,9 @@ _FMT_PROCENTO = ("function(p){return (p.value===null||p.value===undefined||p.val
                  " ? '' : (p.value*100).toFixed(2).replace('.',',')+' %';}")
 _FMT_CISLO = ("function(p){return (p.value===null||p.value===undefined||p.value==='')"
               " ? '' : Number(p.value).toLocaleString('cs-CZ');}")
+# „dd.mm.yyyy" → řadit jako yyyymmdd, ne jako text
+_CMP_DATUM = ("function(a,b){const k=s=>(s||'').split('.').reverse().join('');"
+              "return k(a)<k(b)?-1:k(a)>k(b)?1:0;}")
 
 
 def _col_defs() -> list[dict]:
@@ -474,6 +499,8 @@ def _col_defs() -> list[dict]:
         elif typ == 'cislo':
             col[':valueFormatter'] = _FMT_CISLO
             col['type'] = 'numericColumn'
+        elif typ == 'datum':
+            col[':comparator'] = _CMP_DATUM
         cols.append(col)
     return cols
 
@@ -489,6 +516,12 @@ def _podkladova_tabulka(pobocka: str, user_name: str) -> None:
             return radky
         dnes = datetime.date.today()
         return [r for r in radky if podklad_aktivni(r, dnes)]
+
+    def _tlacitko_vratit():
+        if stav['kos']:
+            ui.button(f'Vrátit smazání ({len(stav["kos"][-1])})',
+                      icon='undo', on_click=lambda: _vrat_smazani()) \
+                .props('color=primary outline no-caps dense')
 
     def _tlacitko_import():
         # dlg_import vzniká až níž — lambda ho dohledá až při kliknutí
@@ -517,11 +550,16 @@ def _podkladova_tabulka(pobocka: str, user_name: str) -> None:
             rid = (a.get('data') or {}).get('id')
             if not rid:
                 return
-            uloz_bunku(int(rid), pole, a.get('newValue'))
-            for r in stav['radky']:
-                if r['id'] == rid:
-                    r[pole] = a.get('newValue')
-                    break
+            try:
+                v = _do_gridu(pole, uloz_bunku(int(rid), pole, a.get('newValue')))
+            except Exception as exc:      # špatný vstup / řádek smazán / DB → vrátit
+                ui.notify(f'Neuloženo: {exc}', type='warning')
+                v = a.get('oldValue')
+            r = next((r for r in stav['radky'] if r['id'] == rid), None)
+            if r is not None:
+                r[pole] = v
+                # setData (ne setDataValue) – nevyvolá znovu cellValueChanged
+                e.sender.run_row_method(str(rid), 'setData', r)
             if pole == 'typ_bonusu':      # řádek patří do jiné podsekce
                 _grid_box.refresh()
 
@@ -578,10 +616,7 @@ def _podkladova_tabulka(pobocka: str, user_name: str) -> None:
                 ui.label(f'Řádků: {pocet} · pravý klik = přidat řádek '
                          f'· Delete = smazat řádek').classes('text-sm text-gray-500')
                 with ui.row().classes('items-center gap-2'):
-                    if stav['kos']:
-                        ui.button(f'Vrátit smazání ({len(stav["kos"][-1])})',
-                                  icon='undo', on_click=_vrat_smazani) \
-                            .props('color=primary outline no-caps dense')
+                    _tlacitko_vratit()
                     ui.button('Smazat označené', icon='delete', on_click=_smaz) \
                         .props('color=negative outline no-caps dense')
 
@@ -591,10 +626,7 @@ def _podkladova_tabulka(pobocka: str, user_name: str) -> None:
                 # prázdná tabulka nemá kam kliknout pravým tlačítkem
                 ui.button('Přidat řádek', icon='add', on_click=_pridej) \
                     .props('color=primary outline no-caps dense')
-                if stav['kos']:     # smazaný poslední řádek musí jít vrátit
-                    ui.button(f'Vrátit smazání ({len(stav["kos"][-1])})',
-                              icon='undo', on_click=_vrat_smazani) \
-                        .props('color=primary outline no-caps dense')
+                _tlacitko_vratit()      # smazaný poslední řádek musí jít vrátit
                 _tlacitko_import()
             return
 
@@ -670,7 +702,11 @@ def _podkladova_tabulka(pobocka: str, user_name: str) -> None:
     def _vrat_smazani():
         if not stav['kos']:
             return
-        pocet = obnov_radky(stav['kos'].pop())
+        pocet = obnov_radky(stav['kos'][-1])
+        if not pocet:                 # záloha zůstává v koši, jde to zkusit znovu
+            ui.notify('Vrácení se nepovedlo (databáze?).', type='negative')
+            return
+        stav['kos'].pop()
         stav['radky'] = nacti_radky(pobocka)
         _grid_box.refresh()
         ui.notify(f'Vráceno řádků: {pocet}', type='positive')
@@ -750,7 +786,7 @@ def _podkladova_tabulka(pobocka: str, user_name: str) -> None:
 
 DATA_DIR = 'Bonusy'                 # kořen vedle aplikace: Bonusy/<pobočka>/Edit|Zpracovano
 TABULKA_DATA = 'bonusy_ao_data'
-TABULKA_KONTAKTY = 'bonusy_ao_kontakty'
+TABULKA_KONTAKTY = 'asm_kontakty_oz'   # Změna OZ z Formulářů ASM (zakládá intranet_asm)
 
 # (db pole, hlavička, sql typ, šířka v gridu)
 DATA_SLOUPCE = [
@@ -792,33 +828,7 @@ def _slozka(pobocka: str, pod: str) -> str:
     return cesta
 
 
-def _datum_hodnota(hodnota):
-    if isinstance(hodnota, datetime.datetime):
-        return hodnota.date()
-    if isinstance(hodnota, datetime.date):
-        return hodnota
-    txt = str(hodnota or '').strip().replace('/', '.')      # „/“ → „.“
-    if not txt:
-        return None
-    for fmt in ('%d.%m.%Y', '%d.%m.%y', '%Y-%m-%d'):
-        try:
-            return datetime.datetime.strptime(txt, fmt).date()
-        except ValueError:
-            continue
-    return None
-
-
-def _cislo_hodnota(hodnota):
-    if isinstance(hodnota, (int, float)):
-        return float(hodnota)
-    txt = str(hodnota or '').strip().replace(' ', '').replace(',', '.')
-    try:
-        return float(txt)
-    except ValueError:
-        return None
-
-
-_SLK_BUNKA = re.compile(r'C;(?:Y(\d+);)?(?:X(\d+);)?K(.*)')
+_SLK_BUNKA = re.compile(r'C;(?:Y(\d+);)?(?:X(\d+);)?(?:Y(\d+);)?K(.*)')   # Y;X i X;Y
 
 
 def _radky_slk(cesta: str, pokrok=None):
@@ -838,7 +848,8 @@ def _radky_slk(cesta: str, pokrok=None):
             m = _SLK_BUNKA.match(line.rstrip('\r\n'))
             if not m:
                 continue
-            sy, sx, k = m.groups()
+            sy, sx, sy2, k = m.groups()
+            sy = sy or sy2
             if sy and int(sy) != y:
                 if radek:
                     yield y, radek
@@ -889,71 +900,18 @@ def uprav_radek(zdroj: dict, kontakty: dict) -> list | None:
     hod['ico'] = ico
     hod['jmeno'] = jmeno
     hod['k_jmeno'] = k_jmeno
-    hod['datum'] = _datum_hodnota(hod['datum'])
-    hod['celk_bez_dph'] = _cislo_hodnota(hod['celk_bez_dph'])
+    hod['datum'] = preved('datum', hod['datum'])
+    hod['celk_bez_dph'] = preved('cislo', hod['celk_bez_dph'])
     return [None if hod.get(p) == '' else hod.get(p) for p in DATA_POLE]
 
 
-def _obdobi_z_nazvu(nazev: str) -> str:
+def _obdobi_z_nazvu(nazev: str) -> str | None:
     m = re.search(r'(\d{2})[_\-. ](\d{4})', nazev)
-    if m:
-        return f'{m.group(2)}-{m.group(1)}'
-    return datetime.date.today().strftime('%Y-%m')
+    return f'{m.group(2)}-{m.group(1)}' if m else None
 
 
-# ─── Kontaktní údaje VO (číselník pro Jméno / K. jméno) ──────────────────────
-
-def parsuj_kontakty(raw: bytes) -> list[tuple]:
-    import openpyxl
-    wb = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
-    try:
-        ws = wb[wb.sheetnames[0]]
-        radky = [list(r) for r in ws.iter_rows(values_only=True)]
-    finally:
-        wb.close()
-
-    def klic(v):
-        return _norm(v).replace(' ', '').replace('.', '')
-
-    mapa, start = {}, None
-    for idx, r in enumerate(radky):
-        volne = {klic(v): i for i, v in enumerate(r) if v not in (None, '')}
-        if 'ico' in volne and 'jmeno' in volne:
-            mapa, start = volne, idx + 1
-            break
-    if start is None:
-        raise ValueError('V souboru nejsou hlavičky IČO / Jméno.')
-    vysledek, videna = [], set()
-    for r in radky[start:]:
-        ico = str(r[mapa['ico']] or '').strip() if mapa['ico'] < len(r) else ''
-        if not ico:
-            continue
-        def bunka(k):
-            i = mapa.get(k)
-            return str(r[i] or '').strip()[:200] if i is not None and i < len(r) else ''
-        ico = ico[:20]
-        if ico in videna:
-            continue            # SVYHLEDAT bere první výskyt IČO
-        videna.add(ico)
-        vysledek.append((ico, bunka('jmeno'), bunka('kjmeno')))
-    return vysledek
-
-
-def uloz_kontakty(dvojice: list[tuple]) -> int:
-    conn = intranet_data.get_db_connection()
-    if not conn:
-        return 0
-    try:
-        cur = conn.cursor()
-        cur.execute(f'DELETE FROM {TABULKA_KONTAKTY}')
-        sql = f'INSERT INTO {TABULKA_KONTAKTY} (ico, jmeno, k_jmeno) VALUES (%s, %s, %s)'
-        for i in range(0, len(dvojice), 5000):
-            cur.executemany(sql, dvojice[i:i + 5000])
-        conn.commit()
-        cur.close()
-        return len(dvojice)
-    finally:
-        conn.close()
+# ─── Kontaktní údaje – Změna OZ (číselník pro Jméno / K. jméno) ─────────────
+# Nahrávají se jednou v Analytickém oddělení → Import (tabulka asm_kontakty_oz).
 
 
 class ChybiKontakty(RuntimeError):
@@ -981,18 +939,6 @@ def nacti_kontakty() -> dict:
         cur = conn.cursor()
         cur.execute(f'SELECT ico, jmeno, k_jmeno FROM {TABULKA_KONTAKTY}')
         return {r[0]: (r[1] or '', r[2] or '') for r in cur.fetchall()}
-    finally:
-        conn.close()
-
-
-def pocet_kontaktu() -> int:
-    conn = intranet_data.get_db_connection()
-    if not conn:
-        return 0
-    try:
-        cur = conn.cursor()
-        cur.execute(f'SELECT COUNT(*) FROM {TABULKA_KONTAKTY}')
-        return cur.fetchone()[0]
     finally:
         conn.close()
 
@@ -1106,6 +1052,8 @@ class _XlsxZapis:
             self.buf.clear()
 
     def close(self) -> None:
+        if self.zip.fp is None:         # už zavřeno (_uloz_radky zavírá před commitem)
+            return
         self.list.write((''.join(self.buf) + '</sheetData></worksheet>').encode())
         self.buf.clear()
         self.list.close()
@@ -1156,13 +1104,6 @@ def inicializace_bonusy_data_db():
                 INDEX idx_ico (ico)
             ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
         """)
-        cur.execute(f"""
-            CREATE TABLE IF NOT EXISTS {TABULKA_KONTAKTY} (
-                ico     VARCHAR(20) COLLATE utf8mb4_bin NOT NULL PRIMARY KEY,
-                jmeno   VARCHAR(200),
-                k_jmeno VARCHAR(200)
-            ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
-        """)
         conn.commit()
         cur.close()
         _BONUSY_DATA_DB_INIT_HOTOVO = True
@@ -1172,53 +1113,77 @@ def inicializace_bonusy_data_db():
         conn.close()
 
 
-def zpracuj_soubor(pobocka: str, nazev: str, pokrok=None) -> tuple[int, str, str]:
-    """Načte soubor z Edit, aplikuje pravidla, uloží do DB a do Zpracovano.
-
-    Období řádku = měsíc data zdanitelného plnění; bez data → z názvu souboru.
-    Celý import je jedna transakce – pád nenechá období z poloviny smazané.
-    Vrací (pocet, cil, prevazujici_obdobi).
+def zpracuj_soubor(pobocka: str, nazev: str, pokrok=None) -> tuple[int, str]:
+    """Načte soubor z Edit, aplikuje pravidla, uloží do DB (viz _uloz_radky)
+    a do Zpracovano. Vrací (pocet, cil).
     """
     zdroj = os.path.join(_slozka(pobocka, 'Edit'), nazev)
-    zaloha_obdobi = _obdobi_z_nazvu(nazev)
-    pocty_obdobi: dict[str, int] = {}
-    smazana: set[str] = set()
     kontakty = nacti_kontakty()
     if not kontakty:
-        raise ChybiKontakty('Chybí kontaktní údaje VO – nejdřív je nahrajte.')
+        raise ChybiKontakty('Chybí kontaktní údaje – Změna OZ. Nahrajte je v Analytickém oddělení → Import.')
+    obdobi_nazev = _obdobi_z_nazvu(nazev)
+    rok = (obdobi_nazev or datetime.date.today().strftime('%Y'))[:4]
+    cil = os.path.join(_data_slozka(pobocka, rok),
+                       f'{os.path.splitext(nazev)[0]}_zpracovano.xlsx')
+    with _XlsxZapis(cil, [h for _f, h, _s, _w in DATA_SLOUPCE]) as sesit:
+        upravene = (r for r in (uprav_radek(z, kontakty)
+                                for z in zdrojove_radky(zdroj, pokrok)) if r is not None)
+        pocet, obdobi = _uloz_radky(pobocka, upravene, obdobi_nazev, sesit)
+    os.remove(zdroj)                     # zdrojový SLK po zpracování pryč
+    if obdobi[:4] != rok:                # název bez období, data z jiného roku → Data/<rok dat>
+        spravny = os.path.join(_data_slozka(pobocka, obdobi[:4]), os.path.basename(cil))
+        os.replace(cil, spravny)
+        cil = spravny
+    return pocet, cil
+
+
+def _uloz_radky(pobocka: str, radky, obdobi_nazev: str | None,
+                sesit=None) -> int:
+    """Řádky v pořadí DATA_POLE → DB (a volitelně do sesit).
+
+    Období řádku = měsíc data zdanitelného plnění; bez data → období z názvu
+    souboru, jinak aktuální měsíc. Import nahrazuje celé období, proto smí
+    soubor pokrýt jen jedno (a to z názvu, pokud ho má) – cizí měsíc by smazal
+    data jiného souboru. Jedna transakce – pád ani odmítnutí nic nezmění.
+    Vrací (počet řádků, období 'YYYY-MM').
+    """
     conn = _prime_spojeni()
     if not conn:
         raise RuntimeError('Databáze není dostupná.')
-    cil = os.path.join(_slozka(pobocka, 'Zpracovano'),
-                       f'{os.path.splitext(nazev)[0]}_zpracovano.xlsx')
     sql = (f'INSERT INTO {TABULKA_DATA} (pobocka_klic, obdobi, {DATA_POLE_SQL}) '
            f'VALUES ({", ".join(["%s"] * (len(DATA_POLE) + 2))})')
     smaz = f'DELETE FROM {TABULKA_DATA} WHERE pobocka_klic=%s AND obdobi=%s'
-    davka, pocet = [], 0
+    zaloha = obdobi_nazev or datetime.date.today().strftime('%Y-%m')
+    obdobi_souboru = obdobi_nazev
+    pocet = 0
+    davka = []
     i_datum = DATA_POLE.index('datum')
     try:
         cur = conn.cursor()
-        with _XlsxZapis(cil, [h for _f, h, _s, _w in DATA_SLOUPCE]) as sesit:
-            for zdrojovy in zdrojove_radky(zdroj, pokrok):
-                radek = uprav_radek(zdrojovy, kontakty)
-                if radek is None:
-                    continue
-                datum = radek[i_datum]
-                obdobi = (datum.strftime('%Y-%m')
-                          if isinstance(datum, (datetime.date, datetime.datetime))
-                          else zaloha_obdobi)
-                if obdobi not in smazana:   # staré řádky období pryč před importem
-                    cur.execute(smaz, (pobocka, obdobi))
-                    smazana.add(obdobi)
-                pocty_obdobi[obdobi] = pocty_obdobi.get(obdobi, 0) + 1
+        for radek in radky:
+            datum = radek[i_datum]
+            obdobi = (datum.strftime('%Y-%m')
+                      if isinstance(datum, (datetime.date, datetime.datetime))
+                      else zaloha)
+            obdobi_souboru = obdobi_souboru or obdobi
+            if obdobi != obdobi_souboru:
+                raise ValueError(f'Soubor obsahuje řádky z období {obdobi_souboru} i {obdobi} '
+                                 '– import zastaven, nic se neuložilo. Rozdělte ho po měsících.')
+            if not pocet:                   # staré řádky období pryč před importem
+                cur.execute(smaz, (pobocka, obdobi))
+            pocet += 1
+            if sesit is not None:
                 sesit.radek(radek)
-                davka.append((pobocka, obdobi, *radek))
-                pocet += 1
-                if len(davka) >= 10000:     # executemany = jeden víceřádkový INSERT
-                    cur.executemany(sql, davka)
-                    davka = []
-            if davka:
+            davka.append((pobocka, obdobi, *radek))
+            if len(davka) >= 10000:         # executemany = jeden víceřádkový INSERT
                 cur.executemany(sql, davka)
+                davka = []
+        if not pocet:                       # špatný formát – zdroj zůstane v Edit
+            raise ValueError('Soubor neobsahuje žádné datové řádky – zkontrolujte formát.')
+        if davka:
+            cur.executemany(sql, davka)
+        if sesit is not None:
+            sesit.close()       # XLSX hotový před commitem – chyba zápisu nezmění DB
         conn.commit()
         cur.close()
     except Exception:
@@ -1226,9 +1191,69 @@ def zpracuj_soubor(pobocka: str, nazev: str, pokrok=None) -> tuple[int, str, str
         raise
     finally:
         conn.close()
-    os.remove(zdroj)                     # zdrojový SLK po zpracování pryč
-    hlavni = max(pocty_obdobi, key=pocty_obdobi.get) if pocty_obdobi else zaloha_obdobi
-    return pocet, cil, hlavni
+    return pocet, obdobi_souboru
+
+
+def zpracovane_radky(cesta: str, pokrok=None):
+    """Řádky ručně vloženého XLSX ze Zpracovano (sloupce jako DATA_SLOUPCE,
+    hlavička v prvních 10 řádcích) → seznamy v pořadí DATA_POLE."""
+    import openpyxl
+    hledane = {_norm(h): f for f, h, _s, _w in DATA_SLOUPCE}
+    wb = openpyxl.load_workbook(cesta, read_only=True, data_only=True)
+    try:
+        ws = wb.worksheets[0]
+        celkem = ws.max_row         # None, když XLSX nemá <dimension>
+        radky = ws.iter_rows(values_only=True)
+        mapa: dict[str, int] = {}
+        for _n, r in zip(range(10), radky):
+            mapa = {hledane[_norm(v)]: i for i, v in enumerate(r) if _norm(v) in hledane}
+            if 'ico' in mapa:
+                break
+        chybi = [h for f, h, _s, _w in DATA_SLOUPCE if f not in mapa]
+        if chybi:
+            raise ValueError(f'{os.path.basename(cesta)}: chybí sloupce {", ".join(chybi)}')
+        for n, r in enumerate(radky, 1):
+            if pokrok and celkem and n % 2000 == 0:
+                pokrok(min(n / celkem, 1.0))
+            hod = {}
+            for f, i in mapa.items():
+                v = r[i] if i < len(r) else None
+                if isinstance(v, float) and v.is_integer():
+                    v = int(v)                  # Excel číslo → text bez „.0“
+                hod[f] = v
+            ico = str(hod['ico'] or '').strip()
+            if not ico or _norm(ico) == 'celkem':
+                continue                        # prázdný / součtový řádek
+            radek = []
+            for f in DATA_POLE:
+                v = hod[f]
+                if f == 'datum':
+                    v = preved('datum', v)
+                elif f == 'celk_bez_dph':
+                    v = preved('cislo', v)
+                elif f == 'ico' and isinstance(v, int):
+                    v = f'{v:08d}'              # IČO jako číslo ztratí nuly
+                else:
+                    v = str(v).strip() if v is not None else ''
+                    v = v or None
+                radek.append(v)
+            yield radek
+    finally:
+        wb.close()
+    if pokrok:
+        pokrok(1.0)
+
+
+def nahraj_zpracovany_job(pobocka: str, nazev: str, pokrok_cesta: str) -> int:
+    """Ručně vložené XLSX ze Zpracovano/Data ('<rok>/název') → DB (proces jako
+    zpracuj_soubor_job). Soubor zůstává; opakované nahrání období přepíše."""
+    try:
+        cesta = os.path.join(_data_slozka(pobocka), nazev)
+        return _uloz_radky(pobocka,
+                           zpracovane_radky(cesta, lambda f: _zapis_pokrok(pokrok_cesta, f)),
+                           _obdobi_z_nazvu(os.path.basename(nazev)))[0]
+    except Exception as exc:
+        raise RuntimeError(str(exc) or type(exc).__name__) from None
 
 
 def _zapis_pokrok(cesta: str, podil: float) -> None:
@@ -1239,7 +1264,7 @@ def _zapis_pokrok(cesta: str, podil: float) -> None:
         pass
 
 
-def zpracuj_soubor_job(pobocka: str, nazev: str, pokrok_cesta: str) -> tuple[int, str, str]:
+def zpracuj_soubor_job(pobocka: str, nazev: str, pokrok_cesta: str) -> tuple[int, str]:
     """Vstup pro intranet_jobs.cpu() – zpracuj_soubor v ODDĚLENÉM PROCESU.
 
     Ve vlákně (asyncio.to_thread) čistě pythonový parser držel GIL, event loop
@@ -1347,7 +1372,8 @@ BONUS_SLOUPCE = DATA_SLOUPCE + [
 _I_ICO, _I_TYP_DOKL, _I_DATUM = 0, 4, 6
 _I_NADR_POPIS, _I_DOD_POPIS, _I_POUZITA_IC, _I_CASTKA = 13, 14, 16, 17
 
-_BONUS_CACHE: dict[str, dict] = {}      # náhled posledního výpočtu (per pobočka|okno|režim)
+_IMPORT_ZAMEK = asyncio.Lock()          # jeden import SLK/XLSX naráz (per proces)
+_BONUS_CACHE: dict[str, dict] = {}      # náhled posledního výpočtu pobočky (jen jeden)
 
 _MAX_RADKU_LIST = 1_000_000             # limit XLSX je 1 048 576 vč. hlavičky
 
@@ -1426,16 +1452,6 @@ def _volby_obdobi(v_db: list[str], vybrane: str | None, rezim: str = 'mesic',
     return out
 
 
-def _bonus_datum(txt) -> datetime.date | None:
-    txt = str(txt or '').strip()
-    if not txt:
-        return None
-    try:
-        return datetime.datetime.strptime(txt, '%d.%m.%Y').date()
-    except ValueError:
-        return None
-
-
 def _bonus_mapy(pobocka: str) -> dict[str, dict]:
     """{typ bonusu: {IČO: [řádky podkladu]}} – jedno IČO může mít víc období
     platnosti (Od–Do). Seřazeno od nejnovějšího Od, aby při překryvu vyhrál
@@ -1445,27 +1461,14 @@ def _bonus_mapy(pobocka: str) -> dict[str, dict]:
         klic = _bonus_typ_klic(r.get('typ_bonusu'))
         ico = str(r.get('ico_zadane') or '').strip()
         if klic and ico:
-            r['_od'] = _bonus_datum(r.get('datum_od'))
-            r['_do'] = _bonus_datum(r.get('datum_do'))
+            r['_od'] = preved('datum', r.get('datum_od'))
+            r['_do'] = preved('datum', r.get('datum_do'))
             r['_rezim'] = _ivl_rezim(r.get('interval'))
             mapy[klic].setdefault(ico, []).append(r)
     for mapa in mapy.values():
         for radky in mapa.values():
             radky.sort(key=lambda p: p['_od'] or datetime.date.min, reverse=True)
     return mapy
-
-
-def _mapy_pro_rezim(mapy: dict[str, dict], rezim: str) -> dict[str, dict]:
-    """Pevný režim počítá jen řádky podkladu s odpovídajícím Intervalem.
-    Režim 'podklad' bere vše, každý řádek ve svém okně."""
-    if rezim == 'podklad':
-        return mapy
-    out: dict[str, dict] = {}
-    for k, mapa in mapy.items():
-        out[k] = {i: [p for p in radky if p['_rezim'] == rezim]
-                  for i, radky in mapa.items()}
-        out[k] = {i: radky for i, radky in out[k].items() if radky}
-    return out
 
 
 def _podklad_pro(mapa: dict, ico: str, datum):
@@ -1497,19 +1500,22 @@ def podklad_aktivni(r: dict, dnes: datetime.date | None = None) -> bool:
     zac = datetime.date(int(mesice[0][:4]), int(mesice[0][5:7]), 1)
     rok, mes = int(mesice[-1][:4]), int(mesice[-1][5:7])
     kon = datetime.date(rok + mes // 12, mes % 12 + 1, 1) - datetime.timedelta(days=1)
-    od = _bonus_datum(r.get('datum_od'))
-    do = _bonus_datum(r.get('datum_do'))
+    od = preved('datum', r.get('datum_od'))
+    do = preved('datum', r.get('datum_do'))
     return (od is None or od <= kon) and (do is None or do >= zac)
 
 
 def _okno_pro_vypocet(pobocka: str, obdobi: str, rezim: str) -> tuple[str, list[str]]:
-    """Okno pevného režimu; u 'podklad' sjednocení oken všech intervalů v podkladu."""
+    """Okno pevného režimu; u 'podklad' sjednocení oken intervalů z podkladu,
+    které zvoleným měsícem končí (ostatní se platí ve svém posledním měsíci)."""
     if rezim != 'podklad':
         return _okno_mesice(obdobi, rezim)
     mesice: set[str] = set()
     for r in nacti_radky(pobocka):
         if _bonus_typ_klic(r.get('typ_bonusu')):
-            mesice.update(_okno_mesice(obdobi, _ivl_rezim(r.get('interval')))[1])
+            okno = _okno_mesice(obdobi, _ivl_rezim(r.get('interval')))[1]
+            if okno[-1] == obdobi:
+                mesice.update(okno)
     return f'{obdobi}-podklad', sorted(mesice or [obdobi])
 
 
@@ -1517,7 +1523,8 @@ def bonus_predkontrola(pobocka: str, obdobi: str, rezim: str) -> dict:
     """Kontroly před výpočtem: uzavřenost okna, data bez datumu, podklad bez platnosti."""
     popis, mesice = _okno_pro_vypocet(pobocka, obdobi, rezim)
     v_db = set(nacti_obdobi(pobocka))
-    chybi = [m for m in mesice if m not in v_db]
+    bezi = datetime.date.today().strftime('%Y-%m')      # běžící měsíc ještě není celý
+    chybi = [m for m in mesice if m not in v_db or m >= bezi]
     bez_data = 0
     if not chybi:
         conn = intranet_data.get_db_connection()
@@ -1533,8 +1540,8 @@ def bonus_predkontrola(pobocka: str, obdobi: str, rezim: str) -> dict:
             cur.close()
         finally:
             conn.close()
-    mapy = _mapy_pro_rezim(_bonus_mapy(pobocka), rezim)
-    podklad = [p for mapa in mapy.values() for radky in mapa.values() for p in radky]
+    podklad = [p for mapa in _bonus_mapy(pobocka).values() for radky in mapa.values()
+               for p in radky if rezim == 'podklad' or p['_rezim'] == rezim]
     bez_platnosti = sum(1 for p in podklad if not p['_od'] and not p['_do'])
     return {'popis': popis, 'mesice': mesice, 'chybi_obdobi': chybi,
             'bez_data': bez_data, 'bez_platnosti': bez_platnosti,
@@ -1588,8 +1595,68 @@ def _bonus_nazev(klic: str, popis: str) -> str:
     return f'bonusy_{klic}_{popis}.xlsx'
 
 
-def _bonus_mesic(datum) -> str:
-    return datum.strftime('%Y-%m')
+# ─── Struktura složky Zpracovano (jako původní aplikace) ─────────────────────
+#   Data/<rok>/            zpracované exporty (…_zpracovano.xlsx)
+#   Mesicni/<rok>/<MM>/    Kvartalni/<rok>/<n>Q/    Pololetni/<rok>/<n>H/
+#   Rocni/<rok>/           Dle podkladu/<rok>/<MM>/   výsledky bonusů
+
+_BONUS_SOUBOR_RE = re.compile(          # _bonus_nazev → skupina 1 = popis okna
+    r'bonusy_(?:' + '|'.join(re.escape(k) for k, _l, _n in BONUS_TYPY) + r')_'
+    r'(\d{4}(?:-(?:\d{2}(?:-podklad)?|Q[1-4]|H[12]))?)\.xlsx')
+
+
+def _bonus_slozka(pobocka: str, popis: str) -> str:
+    """Složka výsledků okna ('2026-Q1' → Zpracovano/Kvartalni/2026/1Q); nevytváří ji."""
+    rok, _, zbytek = popis.partition('-')
+    if zbytek.endswith('-podklad'):
+        pod = ['Dle podkladu', rok, zbytek[:2]]
+    elif zbytek.startswith('Q'):
+        pod = ['Kvartalni', rok, f'{zbytek[1:]}Q']
+    elif zbytek.startswith('H'):
+        pod = ['Pololetni', rok, f'{zbytek[1:]}H']
+    elif zbytek:
+        pod = ['Mesicni', rok, zbytek]
+    else:
+        pod = ['Rocni', rok]
+    return os.path.join(DATA_DIR, pobocka, 'Zpracovano', *pod)
+
+
+def _data_slozka(pobocka: str, rok: str = '') -> str:
+    """Zpracovano/Data, s rokem Zpracovano/Data/<rok> (vytvoří ji)."""
+    return _slozka(pobocka, os.path.join('Zpracovano', 'Data', rok))
+
+
+def _roztrid_zpracovano(pobocka: str) -> None:
+    """XLSX ležící přímo ve Zpracovano nebo Zpracovano/Data (ručně vložené,
+    starší ploché ukládání) přesune do podsložek. Nic nepřepisuje: při kolizi
+    názvu nebo zamčeném souboru (Excel) ho nechá a zkusí to při dalším otevření."""
+    zprac = os.path.join(DATA_DIR, pobocka, 'Zpracovano')
+    for koren in (zprac, os.path.join(zprac, 'Data')):
+        if not os.path.isdir(koren):
+            continue
+        for nazev in _soubory(koren, '.xlsx'):
+            zdroj = os.path.join(koren, nazev)
+            try:
+                m = _BONUS_SOUBOR_RE.fullmatch(nazev)
+                if m:
+                    slozka = _bonus_slozka(pobocka, m.group(1))
+                    os.makedirs(slozka, exist_ok=True)
+                else:       # rok z názvu (…_11_2026…), jinak podle data změny
+                    rok = (_obdobi_z_nazvu(nazev) or str(
+                        datetime.date.fromtimestamp(os.path.getmtime(zdroj)).year))[:4]
+                    slozka = _data_slozka(pobocka, rok)
+                cil = os.path.join(slozka, nazev)
+                if not os.path.exists(cil):
+                    os.rename(zdroj, cil)
+            except OSError as e:
+                print(f'[bonusy_ao] {zdroj} nepřesunut: {e}')
+
+
+def _soubory_dat(data: str) -> list[str]:
+    """XLSX v Data/<rok>/ jako '<rok>/název', nejnovější rok první."""
+    return [os.path.join(rok, n) for rok in sorted(os.listdir(data), reverse=True)
+            if os.path.isdir(os.path.join(data, rok))
+            for n in _soubory(os.path.join(data, rok), '.xlsx')]
 
 
 def _novy_list(wb, hlavicka: list):
@@ -1606,7 +1673,7 @@ def spocitej_bonusy(pobocka: str, obdobi: str, rezim: str = 'mesic', pokrok=None
     import openpyxl
     from openpyxl.cell import WriteOnlyCell
 
-    mapy = _mapy_pro_rezim(_bonus_mapy(pobocka), rezim)
+    mapy = _bonus_mapy(pobocka)
     popis, mesice = _okno_pro_vypocet(pobocka, obdobi, rezim)
     # okno pro součet min. odběru: pevné pro všechny, nebo per řádek podkladu
     okna: dict[int, set[str]] = {}
@@ -1617,11 +1684,31 @@ def spocitej_bonusy(pobocka: str, obdobi: str, rezim: str = 'mesic', pokrok=None
             return okno_pevne
         ms = okna.get(id(p))
         if ms is None:
-            ms = set(_okno_mesice(obdobi, p['_rezim'])[1])
+            okno = _okno_mesice(obdobi, p['_rezim'])[1]
+            # okno se platí jen v měsíci, kterým končí – jinak každý měsíc znovu
+            ms = set(okno) if okno[-1] == obdobi else set()
             okna[id(p)] = ms
         return ms
 
-    hotovo = _slozka(pobocka, 'Zpracovano')
+    def _zapocitane(conn, pokrok_od: float):
+        """(d, klic, p, okno) – datový řádek × typ bonusu, který se počítá.
+        Platný řádek podkladu se hledá mezi všemi (novější vyhrává); má-li jiný
+        Interval než pevný režim, IČO se v tomto režimu nepočítá."""
+        for i, d in enumerate(_bonus_data_radky(conn, pobocka, mesice)):
+            if pokrok and celkem and i % 2000 == 0:
+                pokrok(pokrok_od + i / (2 * celkem))
+            ico = str(d[_I_ICO] or '').strip()
+            for klic, mapa in mapy.items():
+                p = _podklad_pro(mapa, ico, d[_I_DATUM])
+                if p is None or (rezim != 'podklad' and p['_rezim'] != rezim) \
+                        or _bonus_vyhodit(p, d):
+                    continue
+                okno = _okno_radku(p)
+                if d[_I_DATUM].strftime('%Y-%m') in okno:
+                    yield d, klic, p, okno
+
+    hotovo = _bonus_slozka(pobocka, popis)
+    os.makedirs(hotovo, exist_ok=True)
     conn = intranet_data.get_db_connection()
     if not conn:
         raise RuntimeError('Databáze není dostupná.')
@@ -1635,20 +1722,11 @@ def spocitej_bonusy(pobocka: str, obdobi: str, rezim: str = 'mesic', pokrok=None
 
         # 1. průchod – obrat za klíč (skupina, jinak IČO) a měsíc, pro min. odběr
         soucty = {k: {} for k, _l, _n in BONUS_TYPY}
-        for i, d in enumerate(_bonus_data_radky(conn, pobocka, mesice)):
-            ico = str(d[_I_ICO] or '').strip()
-            mes = _bonus_mesic(d[_I_DATUM])
-            for klic, mapa in mapy.items():
-                p = _podklad_pro(mapa, ico, d[_I_DATUM])
-                if p is None or _bonus_vyhodit(p, d):
-                    continue
-                if mes not in _okno_radku(p):
-                    continue
-                kl = str(p['skupina'] or '').strip() or ico
-                po_mesicich = soucty[klic].setdefault(kl, {})
-                po_mesicich[mes] = po_mesicich.get(mes, 0.0) + float(d[_I_CASTKA] or 0)
-            if pokrok and celkem and i % 2000 == 0:
-                pokrok(i / (2 * celkem))
+        for d, klic, p, _okno in _zapocitane(conn, 0.0):
+            mes = d[_I_DATUM].strftime('%Y-%m')
+            kl = str(p['skupina'] or '').strip() or str(d[_I_ICO] or '').strip()
+            po_mesicich = soucty[klic].setdefault(kl, {})
+            po_mesicich[mes] = po_mesicich.get(mes, 0.0) + float(d[_I_CASTKA] or 0)
 
         # 2. průchod – výstupní řádky + zápis
         hlavicka = [h for _f, h, _t, _w in BONUS_SLOUPCE]
@@ -1658,61 +1736,61 @@ def spocitej_bonusy(pobocka: str, obdobi: str, rezim: str = 'mesic', pokrok=None
         pocty = {k: 0 for k, _l, _n in BONUS_TYPY}
         nahled = {k: [] for k, _l, _n in BONUS_TYPY}
 
-        for i, d in enumerate(_bonus_data_radky(conn, pobocka, mesice)):
+        for d, klic, p, okno in _zapocitane(conn, 0.5):
             ico = str(d[_I_ICO] or '').strip()
-            mes = _bonus_mesic(d[_I_DATUM])
-            for klic, mapa in mapy.items():
-                p = _podklad_pro(mapa, ico, d[_I_DATUM])
-                if p is None or _bonus_vyhodit(p, d):
-                    continue
-                okno = _okno_radku(p)
-                if mes not in okno:
-                    continue
-                castka = float(d[_I_CASTKA] or 0)
-                proc = p['procento_bonusu'] or 0.0
-                if _bonus_nulovat(p, d):
-                    proc = 0.0
-                kc = round(castka * proc, 2)
-                skupina = str(p['skupina'] or '').strip()
-                min_odber = p['minimalni_odber']
-                if min_odber is not None:
-                    po_mesicich = soucty[klic].get(skupina or ico, {})
-                    if sum(po_mesicich.get(m, 0.0) for m in okno) < min_odber:
-                        kc = 0.0
-                radek = list(d) + [proc, kc, skupina, min_odber]
+            castka = float(d[_I_CASTKA] or 0)
+            proc = p['procento_bonusu'] or 0.0
+            if _bonus_nulovat(p, d):
+                proc = 0.0
+            # Decimal: na floatu round(12.5 * 0.01, 2) = 0.12, ne 0.13
+            kc = float((Decimal(str(castka)) * Decimal(str(proc)))
+                       .quantize(Decimal('0.01'), ROUND_HALF_UP))
+            skupina = str(p['skupina'] or '').strip()
+            min_odber = p['minimalni_odber']
+            if min_odber is not None:
+                po_mesicich = soucty[klic].get(skupina or ico, {})
+                if sum(po_mesicich.get(m, 0.0) for m in okno) < min_odber:
+                    kc = 0.0
+            radek = list(d) + [proc, kc, skupina, min_odber]
 
-                if na_listu[klic] >= _MAX_RADKU_LIST:   # limit XLSX -> další list
-                    ws[klic] = _novy_list(wb[klic], hlavicka)
-                    na_listu[klic] = 0
-                bunky = list(radek)
-                datum = bunky[_I_DATUM]
-                if isinstance(datum, (datetime.date, datetime.datetime)):
-                    b = WriteOnlyCell(ws[klic], value=datum)
-                    b.number_format = 'DD.MM.YYYY'
-                    bunky[_I_DATUM] = b
-                b = WriteOnlyCell(ws[klic], value=proc)
-                b.number_format = '0.00%'
-                bunky[len(DATA_POLE)] = b
-                ws[klic].append(bunky)
-                na_listu[klic] += 1
-                pocty[klic] += 1
-                if len(nahled[klic]) < 500:
-                    n = dict(zip(DATA_POLE, d))
-                    if isinstance(n.get('datum'), (datetime.date, datetime.datetime)):
-                        n['datum'] = n['datum'].strftime('%d.%m.%Y')
-                    n['celk_bez_dph'] = castka
-                    n.update(bonus_proc=proc, bonus_kc=kc,
-                             skupina=skupina, min_odber=min_odber)
-                    nahled[klic].append(n)
-            if pokrok and celkem and i % 2000 == 0:
-                pokrok(0.5 + i / (2 * celkem))
+            if na_listu[klic] >= _MAX_RADKU_LIST:   # limit XLSX -> další list
+                ws[klic] = _novy_list(wb[klic], hlavicka)
+                na_listu[klic] = 0
+            bunky = list(radek)
+            datum = bunky[_I_DATUM]
+            if isinstance(datum, (datetime.date, datetime.datetime)):
+                b = WriteOnlyCell(ws[klic], value=datum)
+                b.number_format = 'DD.MM.YYYY'
+                bunky[_I_DATUM] = b
+            b = WriteOnlyCell(ws[klic], value=proc)
+            b.number_format = '0.00%'
+            bunky[len(DATA_POLE)] = b
+            ws[klic].append(bunky)
+            na_listu[klic] += 1
+            pocty[klic] += 1
+            if len(nahled[klic]) < 500:
+                n = dict(zip(DATA_POLE, d))
+                if isinstance(n.get('datum'), (datetime.date, datetime.datetime)):
+                    n['datum'] = n['datum'].strftime('%d.%m.%Y')
+                n['celk_bez_dph'] = castka
+                n.update(bonus_proc=proc, bonus_kc=kc,
+                         skupina=skupina, min_odber=min_odber)
+                nahled[klic].append(n)
     finally:
         conn.close()
 
     soubory = {}
     for klic, _lbl, _n in BONUS_TYPY:
         cil = os.path.join(hotovo, _bonus_nazev(klic, popis))
-        wb[klic].save(cil)
+        # přes dočasný soubor: souběžný výpočet ani stahování nevidí půlku XLSX
+        fd, tmp = tempfile.mkstemp(dir=hotovo, suffix='.tmp')
+        os.close(fd)
+        try:
+            wb[klic].save(tmp)
+            os.replace(tmp, cil)
+        except BaseException:
+            os.remove(tmp)
+            raise
         soubory[klic] = cil
     if pokrok:
         pokrok(1.0)
@@ -1739,7 +1817,6 @@ def _bonus_col_defs() -> list[dict]:
 @refreshable_na_klienta
 def _bonusy_sekce(pobocka: str, user_name: str) -> None:
     inicializace_bonusy_data_db()
-    hotovo = _slozka(pobocka, 'Zpracovano')
     obdobi_klice = nacti_obdobi(pobocka)
     stav_klic = f'bonusy_ao_bonus_obdobi_{pobocka}'
     obdobi_sel = app.storage.user.get(stav_klic)
@@ -1758,7 +1835,9 @@ def _bonusy_sekce(pobocka: str, user_name: str) -> None:
     nahled_sel = bool(app.storage.user.get(nahled_klic))
     okno_popis, _ = (
         _okno_pro_vypocet(pobocka, obdobi_sel, rezim_sel) if obdobi_sel else ('', []))
-    vysledek = _BONUS_CACHE.get(f'{pobocka}|{okno_popis}|{rezim_sel}')
+    vysledek = _BONUS_CACHE.get(pobocka)
+    if vysledek and (vysledek['popis'], vysledek['rezim']) != (okno_popis, rezim_sel):
+        vysledek = None
 
     async def _spocitej():
         if not obdobi_sel:
@@ -1770,7 +1849,7 @@ def _bonusy_sekce(pobocka: str, user_name: str) -> None:
             ui.notify(f'Chyba kontroly: {exc}', type='negative', timeout=10000)
             return
         if kontrola['chybi_obdobi']:
-            ui.notify(f'Okno {kontrola["popis"]} není uzavřené – nejdřív zpracujte '
+            ui.notify(f'Okno {kontrola["popis"]} není uzavřené – chybí nebo ještě běží '
                       f'období: {", ".join(kontrola["chybi_obdobi"])}',
                       type='negative', timeout=15000)
             return
@@ -1821,7 +1900,7 @@ def _bonusy_sekce(pobocka: str, user_name: str) -> None:
         finally:
             casovac.cancel()
             dlg.close()
-        _BONUS_CACHE[f'{pobocka}|{out["popis"]}|{rezim_sel}'] = out
+        _BONUS_CACHE[pobocka] = out
         ui.notify(f'Bonusy {out["popis"]} spočteny: ' + ', '.join(
             f'{lbl} {out["pocty"][k]}' for k, lbl, _n in BONUS_TYPY), type='positive')
         intranet_logger.log_activity(
@@ -1868,7 +1947,8 @@ def _bonusy_sekce(pobocka: str, user_name: str) -> None:
                     .classes('text-sm text-gray-400')
             ui.space()
             for klic, lbl, _n in BONUS_TYPY:
-                plna = os.path.join(hotovo, _bonus_nazev(klic, okno_popis))
+                plna = os.path.join(_bonus_slozka(pobocka, okno_popis),
+                                    _bonus_nazev(klic, okno_popis))
                 if obdobi_sel and os.path.isfile(plna):
                     ui.button(f'Stáhnout {lbl}', icon='download',
                               on_click=lambda _e, c=plna:
@@ -1909,23 +1989,10 @@ def _bonusy_sekce(pobocka: str, user_name: str) -> None:
                             .classes('text-xs text-gray-500')
 
 
-def _soubory(cesta: str, pripona: str) -> list[tuple]:
-    out = []
-    for nazev in sorted(os.listdir(cesta)):
-        plna = os.path.join(cesta, nazev)
-        if (os.path.isfile(plna) and not nazev.startswith('~$')
-                and nazev.lower().endswith(pripona)):
-            out.append((nazev, os.path.getsize(plna)))
-    return out
-
-
-# výstupy výpočtu bonusů (_bonus_nazev) leží taky ve Zpracovano – v sekci Data je nechceme
-_BONUS_SOUBOR_RE = re.compile(
-    r'^bonusy_(?:' + '|'.join(re.escape(k) for k, _l, _n in BONUS_TYPY) + r')_', re.I)
-
-
-def _je_bonus_soubor(nazev: str) -> bool:
-    return bool(_BONUS_SOUBOR_RE.match(nazev))
+def _soubory(cesta: str, pripona: str) -> list[str]:
+    return [n for n in sorted(os.listdir(cesta))
+            if not n.startswith('~$') and n.lower().endswith(pripona)
+            and os.path.isfile(os.path.join(cesta, n))]
 
 
 def _kratky_nazev(nazev: str) -> str:
@@ -1948,11 +2015,61 @@ def _data_col_defs() -> list[dict]:
     return cols
 
 
+async def _spust_import(pobocka: str, user_name: str, nazev: str, nahrat: bool = False) -> bool:
+    """Edit/SLK → zpracovat; nahrat=True: XLSX ze Zpracovano/Data → DB. Překryv
+    s průběhem, hlášení a log; ChybiKontakty jde volajícímu. True = povedlo se."""
+    fd, pokrok_cesta = tempfile.mkstemp(prefix='jipka_bonusy_', suffix='.pokrok')
+    os.close(fd)
+    dlg, kruh, popisek = prekryv_kolecko(
+        f'{"Nahrávám do databáze" if nahrat else "Zpracovávám"} {nazev}…')
+    dlg.open()
+
+    def _tik():
+        try:
+            with open(pokrok_cesta) as f:
+                proc = float(f.read()) * 100
+        except (OSError, ValueError):   # ještě/už nic, nebo worker právě zapisuje
+            return
+        kruh.set_value(proc)
+        popisek.set_text(f'{proc:.0f} %')
+
+    casovac = ui.timer(0.2, _tik)
+    try:
+        # Proces, ne vlákno – viz zpracuj_soubor_job. Zámek: dva importy
+        # najednou by psaly stejné .tmp a zamykaly si navzájem řádky v DB.
+        async with _IMPORT_ZAMEK:
+            if nahrat:
+                pocet = await intranet_jobs.cpu(
+                    nahraj_zpracovany_job, pobocka, nazev, pokrok_cesta)
+            else:
+                pocet, cil = await intranet_jobs.cpu(
+                    zpracuj_soubor_job, pobocka, nazev, pokrok_cesta)
+    except ChybiKontakty:
+        raise
+    except Exception as exc:
+        ui.notify(f'Chyba zpracování {nazev}: {exc}', type='negative', timeout=10000)
+        return False
+    finally:
+        casovac.cancel()
+        dlg.close()
+        try:
+            os.remove(pokrok_cesta)
+        except OSError:
+            pass
+    kam = 'databáze' if nahrat else os.path.basename(cil)
+    ui.notify(f'{nazev}: {pocet} řádků → {kam}', type='positive')
+    intranet_logger.log_activity(
+        user_name, 'Bonusy AO',
+        f'{pobocka}: {"nahrán do DB" if nahrat else "zpracován"} soubor {nazev} '
+        f'({pocet} řádků)')
+    return True
+
+
 @refreshable_na_klienta
 def _data_sekce(pobocka: str, user_name: str) -> None:
     inicializace_bonusy_data_db()
     edit = _slozka(pobocka, 'Edit')
-    hotovo = _slozka(pobocka, 'Zpracovano')
+    hotovo = _data_slozka(pobocka)
     obdobi_klic = f'bonusy_ao_obdobi_{pobocka}'
     obdobi_klice = nacti_obdobi(pobocka)
     obdobi_sel = app.storage.user.get(obdobi_klic)
@@ -1961,45 +2078,12 @@ def _data_sekce(pobocka: str, user_name: str) -> None:
         app.storage.user[obdobi_klic] = None
     radky, celkem = nacti_data_nahled(pobocka, obdobi_sel) if obdobi_sel else ([], 0)
 
-    async def _zpracuj(nazev: str):
-        fd, pokrok_cesta = tempfile.mkstemp(prefix='jipka_bonusy_', suffix='.pokrok')
-        os.close(fd)
-        dlg, kruh, popisek = prekryv_kolecko(f'Zpracovávám {nazev}…')
-        dlg.open()
-
-        def _tik():
-            try:
-                with open(pokrok_cesta) as f:
-                    proc = float(f.read()) * 100
-            except (OSError, ValueError):   # ještě/už nic, nebo worker právě zapisuje
-                return
-            kruh.set_value(proc)
-            popisek.set_text(f'{proc:.0f} %')
-
-        casovac = ui.timer(0.2, _tik)
+    async def _zpracuj(nazev: str, nahrat: bool = False):
         try:
-            # Proces, ne vlákno – viz zpracuj_soubor_job.
-            pocet, cil, _obdobi_sou = await intranet_jobs.cpu(
-                zpracuj_soubor_job, pobocka, nazev, pokrok_cesta)
+            if await _spust_import(pobocka, user_name, nazev, nahrat):
+                _data_sekce.refresh()   # náhled zůstává prázdný, dokud si ho uživatel nezvolí
         except ChybiKontakty as exc:
             ui.notify(str(exc), type='warning', timeout=8000)
-            dlg_kontakty.open()
-            return
-        except Exception as exc:
-            ui.notify(f'Chyba zpracování: {exc}', type='negative', timeout=10000)
-            return
-        finally:
-            casovac.cancel()
-            dlg.close()
-            try:
-                os.remove(pokrok_cesta)
-            except OSError:
-                pass
-        ui.notify(f'{nazev}: {pocet} řádků → {os.path.basename(cil)}', type='positive')
-        intranet_logger.log_activity(
-            user_name, 'Bonusy AO',
-            f'{pobocka}: zpracován soubor {nazev} ({pocet} řádků)')
-        _data_sekce.refresh()       # náhled zůstává prázdný, dokud si ho uživatel nezvolí
 
     async def _zmen_obdobi(e):
         app.storage.user[obdobi_klic] = e.value
@@ -2044,47 +2128,6 @@ def _data_sekce(pobocka: str, user_name: str) -> None:
             ui.button('Smazat', icon='delete', on_click=_smaz_obdobi) \
                 .props('color=negative no-caps')
 
-    async def _on_kontakty(e):
-        zdroj = None
-        for att in ('content', 'file', 'stream', 'data', 'file_obj'):
-            val = getattr(e, att, None)
-            if val is not None and hasattr(val, 'read'):
-                zdroj = val
-                break
-        if zdroj is None:
-            ui.notify('Nepodařilo se načíst obsah souboru.', type='negative')
-            return
-        raw = zdroj.read()
-        if inspect.isawaitable(raw):
-            raw = await raw
-        # NiceGUI 3.x má jméno na e.file.name, starší verze na e.name.
-        nazev = (getattr(getattr(e, 'file', None), 'name', None)
-                 or getattr(e, 'name', None) or '')
-        if not nazev.lower().endswith('.xlsx'):   # accept= je jen nápověda
-            ui.notify('Kontaktní údaje VO nahrajte jako .xlsx.', type='warning')
-            return
-        try:
-            # openpyxl je čistý Python → proces, jinak to samé co SLK
-            dvojice = await intranet_jobs.cpu(parsuj_kontakty, raw)
-            pocet = await asyncio.to_thread(uloz_kontakty, dvojice)
-        except Exception as exc:
-            ui.notify(f'Chyba: {exc}', type='negative', timeout=10000)
-            return
-        ui.notify(f'Načteno {pocet} kontaktů.', type='positive')
-        dlg_kontakty.close()
-        _data_sekce.refresh()
-
-    with ui.dialog() as dlg_kontakty, ui.card().classes('w-[560px]'):
-        ui.label('Kontaktní údaje VO').classes('text-lg font-bold')
-        ui.label('Nahraj nejnovější soubor „Kontaktní údaje – Změna OZ k DD.MM.YYYY“ '
-                 '(.xlsx). Podle IČO se z něj doplňuje Jméno a K. jméno.') \
-            .classes('text-xs text-gray-500')
-        ui.label(f'V databázi: {pocet_kontaktu()} záznamů').classes('text-sm')
-        ui.upload(on_upload=_on_kontakty, auto_upload=True, max_file_size=50_000_000,
-                  label='Vybrat soubor').props('accept=.xlsx').classes('w-full')
-        with ui.row().classes('w-full justify-end'):
-            ui.button('Zavřít', on_click=dlg_kontakty.close).props('flat no-caps')
-
     with ui.column().classes('w-full gap-2'):
         def _popis_radku(text: str, ikona: str) -> None:
             """Popisek řádku panelu – pevná šířka, aby ovládací prvky lícovaly pod sebou."""
@@ -2100,8 +2143,8 @@ def _data_sekce(pobocka: str, user_name: str) -> None:
                 soubory = _soubory(edit, '.slk')
                 if soubory:
                     vyber = ui.select(
-                        {n: _kratky_nazev(n) for n, _ in soubory},
-                        value=soubory[0][0], label='Soubor') \
+                        {n: _kratky_nazev(n) for n in soubory},
+                        value=soubory[0], label='Soubor') \
                         .props('dense outlined options-dense').style(sirka_volby)
 
                     async def _klik(_e=None, v=vyber):
@@ -2113,29 +2156,33 @@ def _data_sekce(pobocka: str, user_name: str) -> None:
                     ui.button('Zpracovat', icon='play_arrow', on_click=_klik) \
                         .props('color=primary outline no-caps dense')
 
-            # 2) hotové – složka Zpracovano; stažení přes pravé tlačítko myši
+            # 2) hotové – Zpracovano/Data/<rok>; stažení přes pravé tlačítko myši
             with ui.row().classes('w-full items-center gap-3 no-wrap'):
                 _popis_radku('Zpracováno', 'task_alt')
-                hotove = [s for s in _soubory(hotovo, '.xlsx')
-                          if not _je_bonus_soubor(s[0])]
+                hotove = _soubory_dat(hotovo)
                 if not hotove:
                     ui.label('Zatím nic zpracovaného.').classes('text-sm text-gray-400')
                 else:
                     with ui.row().classes('items-center gap-2'):
-                        for nazev, _ in hotove:
+                        for nazev in hotove:
                             with ui.element('div').classes(
                                     'flex items-center gap-1 px-2 py-1 rounded-md border '
                                     'border-green-200 bg-green-50 hover:bg-green-100 '
                                     'text-sm text-green-900 select-none cursor-context-menu'):
                                 ui.icon('description', size='16px', color='green-7')
-                                ui.label(_kratky_nazev(nazev))
+                                ui.label(_kratky_nazev(os.path.basename(nazev)))
                                 with ui.context_menu():
                                     with ui.menu_item(
                                             on_click=lambda _e, n=nazev: ui.download.file(
-                                                os.path.join(hotovo, n), n)):
+                                                os.path.join(hotovo, n), os.path.basename(n))):
                                         with ui.item_section().props('avatar'):
                                             ui.icon('download')
                                         ui.item_section('Stáhnout')
+                                    with ui.menu_item(
+                                            on_click=lambda _e, n=nazev: _zpracuj(n, nahrat=True)):
+                                        with ui.item_section().props('avatar'):
+                                            ui.icon('upload')
+                                        ui.item_section('Nahrát do databáze')
 
             # 3) data v databázi – volba období pro náhled / mazání
             with ui.row().classes('w-full items-center gap-3 no-wrap'):
@@ -2152,9 +2199,6 @@ def _data_sekce(pobocka: str, user_name: str) -> None:
                 else:
                     ui.label('Žádná data v databázi.').classes('text-sm text-gray-400')
                 ui.space()
-                ui.button('Kontaktní údaje VO', icon='contacts',
-                          on_click=dlg_kontakty.open) \
-                    .props('color=primary outline no-caps dense')
                 ui.button('Obnovit', icon='refresh', on_click=_data_sekce.refresh) \
                     .props('color=teal outline no-caps dense')
         if not obdobi_sel:
@@ -2182,9 +2226,26 @@ def _hlavicka(nadpis: str, zpet, tooltip: str):
         ui.label(nadpis).classes('text-2xl font-bold text-gray-800')
 
 
+def _import_sekce(user_id: int, user_name: str, vsechna_prava: list):
+    """Centrální import: číselníky ASM (Dealer, kontakty VO / Změna OZ, GIST obrat) + karty zboží."""
+    import intranet_asm, intranet_lupa      # líně: těžké moduly, zbytek AO je nepotřebuje
+    plny = intranet_prava.ma_pristup_analyticke(vsechna_prava)
+    with ui.column().classes('w-full gap-6'):
+        if plny or 'asm_vkladatel' in vsechna_prava:
+            intranet_asm.inicializace_asm_db()     # migrace tabulek; po prvním běhu no-op
+
+            @ui.refreshable
+            def _asm():
+                intranet_asm._panel_data(user_name, _asm.refresh)
+            _asm()
+        if plny or 'lupa_vkladatel' in vsechna_prava:
+            with ui.card().classes('w-full max-w-3xl p-6 rounded-2xl shadow-lg'):
+                intranet_lupa.vykresli_import_karet(user_id, user_name)
+
+
 def vykresli_analyticke(user_id: int, user_name: str, vsechna_prava: list):
-    """Záložka Analytické oddělení: rozcestník → Pobočkové bonusy → 14 poboček → detail."""
-    if not intranet_prava.ma_pristup_analyticke(vsechna_prava):
+    """Záložka Analytické oddělení: rozcestník → Pobočkové bonusy / KPI / Kontakty / Import."""
+    if not intranet_prava.ma_pristup_import(vsechna_prava):
         with ui.column().classes('items-center py-24 gap-4'):
             ui.icon('lock', size='4rem', color='grey-4')
             ui.label('K Analytickému oddělení nemáte přístup.') \
@@ -2194,6 +2255,7 @@ def vykresli_analyticke(user_id: int, user_name: str, vsechna_prava: list):
     inicializace_bonusy_ao_db()
     sekce_klic = f'analyticke_sekce_{user_id}'       # dlaždice v Přehledu ho nuluje
     pobocka_klic = f'bonusy_ao_pobocka_{user_id}'
+    plny = intranet_prava.ma_pristup_analyticke(vsechna_prava)   # jinak jen vkladatel → rovnou Import
 
     def _nastav(klic, hodnota):
         app.storage.user[klic] = hodnota
@@ -2205,21 +2267,27 @@ def vykresli_analyticke(user_id: int, user_name: str, vsechna_prava: list):
 
     @ui.refreshable
     def _panel():
-        sekce = app.storage.user.get(sekce_klic)
+        sekce = app.storage.user.get(sekce_klic) if plny else 'import'
+        if sekce == 'import':
+            if plny:
+                _hlavicka('Import', lambda: _nastav(sekce_klic, None), 'Zpět na Analytické oddělení')
+            _import_sekce(user_id, user_name, vsechna_prava)
+            return
         if sekce == 'kpi':
             _hlavicka('KPI', lambda: _nastav(sekce_klic, None), 'Zpět na Analytické oddělení')
             intranet_kpi.vykresli(user_name)
             return
         if sekce == 'kontakty':
-            _hlavicka('Kontakty Nákupčí', lambda: _nastav(sekce_klic, None), 'Zpět na Analytické oddělení')
+            _hlavicka('Kontakty', lambda: _nastav(sekce_klic, None), 'Zpět na Analytické oddělení')
             intranet_kontakty_asm.vykresli(user_name)
             return
         if sekce != 'bonusy':
             ui.label('Analytické oddělení').classes('text-3xl font-bold text-gray-800 mb-6')
             with ui.row().classes('w-full gap-8 flex-wrap pt-4'):
-                _dlazdice('💰', 'Pobočkové bon', _otevri_bonusy)
+                _dlazdice('💰', 'Pobočkové bonusy', _otevri_bonusy)
                 _dlazdice('📈', 'KPI', lambda: _nastav(sekce_klic, 'kpi'))
-                _dlazdice('📇', 'Kontakty Nákupčí', lambda: _nastav(sekce_klic, 'kontakty'))
+                _dlazdice('📇', 'Kontakty', lambda: _nastav(sekce_klic, 'kontakty'))
+                _dlazdice('⬆️', 'Import', lambda: _nastav(sekce_klic, 'import'))
             return
         sel = app.storage.user.get(pobocka_klic)
         if sel not in POBOCKY:
@@ -2229,6 +2297,7 @@ def vykresli_analyticke(user_id: int, user_name: str, vsechna_prava: list):
                 for p in POBOCKY:
                     _dlazdice('🏬', p, lambda pb=p: _nastav(pobocka_klic, pb))
         else:
+            _roztrid_zpracovano(sel)
             with ui.column().classes('w-full gap-0'):
                 _hlavicka(f'Pobočkové bonusy – {sel}', lambda: _nastav(pobocka_klic, None),
                           'Zpět na výběr pobočky')
@@ -2253,7 +2322,18 @@ def vykresli_analyticke(user_id: int, user_name: str, vsechna_prava: list):
     _panel()
 
 
-if __name__ == '__main__':      # rychlá kontrola zapisovače XLSX
+if __name__ == '__main__':      # rychlá kontrola převodů, oken a zapisovače XLSX
+    assert preved('procento', 3) == preved('procento', '3') == preved('procento', 0.03) == 0.03
+    assert preved('procento', '0,5 %') == 0.005 and preved('procento', '0,5') == 0.5
+    assert preved('cislo', '1.234,56') == preved('cislo', '1 234,56') == 1234.56
+    assert preved('datum', '1. 3. 2025') == preved('datum', '01.03.2025') == datetime.date(2025, 3, 1)
+    assert preved('datum', '') is None and preved('sklad6', 'Ano - Centrála') == 'Ano – Centrála'
+    assert _okno_mesice('2026-01', 'kvartal') == ('2026-Q1', ['2026-01', '2026-02', '2026-03'])
+    assert _okno_mesice('2025-12', 'pololeti')[1][0] == '2025-07'
+    # 'podklad': kvartální řádek se platí jen v posledním měsíci kvartálu (bez DB)
+    globals()['nacti_radky'] = lambda _p: [{'typ_bonusu': 'konto o', 'interval': 'kvartalni'}]
+    assert _okno_pro_vypocet('X', '2026-02', 'podklad') == ('2026-02-podklad', ['2026-02'])
+    assert _okno_pro_vypocet('X', '2026-03', 'podklad')[1] == ['2026-01', '2026-02', '2026-03']
     assert _xlsx_sloupce(28)[-3:] == ['Z', 'AA', 'AB']
     with tempfile.TemporaryDirectory() as slozka:
         cesta = os.path.join(slozka, 'test.xlsx')
@@ -2272,5 +2352,26 @@ if __name__ == '__main__':      # rychlá kontrola zapisovače XLSX
         assert r[0].value == '0123', r[0].value       # IČO s nulou zůstává text
         assert r[1].value == datetime.datetime(2025, 1, 2)
         assert r[2].value == 'nan'                    # nan/inf nesmí rozbít XML
-    print('OK: _XlsxZapis')
+        # roztřídění Zpracovano (DATA_DIR je relativní k cwd)
+        puvodni = os.getcwd()
+        os.chdir(slozka)
+        try:
+            zprac = os.path.join(DATA_DIR, 'X', 'Zpracovano')
+            os.makedirs(os.path.join(zprac, 'Data'))
+            for n in ('bonusy_konto_o_2026-Q1.xlsx', 'bonusy_konto_o_2026-11-podklad.xlsx',
+                      'X_11_2025_data_zpracovano.xlsx', 'Data/rucni_03_2026.xlsx'):
+                open(os.path.join(zprac, n), 'w').close()
+            _roztrid_zpracovano('X')
+            for n in ('Kvartalni/2026/1Q/bonusy_konto_o_2026-Q1.xlsx',
+                      'Dle podkladu/2026/11/bonusy_konto_o_2026-11-podklad.xlsx',
+                      'Data/2025/X_11_2025_data_zpracovano.xlsx'):
+                assert os.path.isfile(os.path.join(zprac, n)), n
+            assert _soubory_dat(os.path.join(zprac, 'Data')) == [
+                os.path.join('2026', 'rucni_03_2026.xlsx'),
+                os.path.join('2025', 'X_11_2025_data_zpracovano.xlsx')]
+            assert _bonus_slozka('X', '2026-H2').endswith(os.path.join('Pololetni', '2026', '2H'))
+            assert _bonus_slozka('X', '2026').endswith(os.path.join('Rocni', '2026'))
+        finally:
+            os.chdir(puvodni)
+    print('OK: preved, _okno_mesice, _XlsxZapis, Zpracovano')
 
