@@ -1132,6 +1132,9 @@ def inicializace_db():
         # Token odkazu, přes který se test psal — jediná vazba výsledku na zadavatele.
         try: cursor.execute("ALTER TABLE vysledky_kvizu ADD COLUMN pristup_token VARCHAR(64) DEFAULT NULL")
         except Exception: pass
+        # Práh úspěšnosti platný v době testu — historie podle něj barví splněno / nesplněno.
+        try: cursor.execute("ALTER TABLE vysledky_kvizu ADD COLUMN min_procento INT DEFAULT NULL")
+        except Exception: pass
         try: cursor.execute("CREATE INDEX idx_vysledky_pristup ON vysledky_kvizu (pristup_token)")
         except Exception: pass
         cursor.execute("CREATE TABLE IF NOT EXISTS zaznamy_odpovedi (id INT AUTO_INCREMENT PRIMARY KEY, vysledek_id INT, poradi INT, otazka TEXT, tvoje_volba TEXT, spravna_odpoved TEXT, hodnoceni VARCHAR(50), FOREIGN KEY (vysledek_id) REFERENCES vysledky_kvizu(id) ON DELETE CASCADE) ENGINE=InnoDB")
@@ -2631,14 +2634,15 @@ def smaz_uzivatele(email) -> tuple[bool, str]:
         if conn: conn.close()
 
 
-def uloz_vysledek_kvizu(user_id, stav, uspesnost, body, doba, historie_odpovedi=None, host_jmeno=None, host_prijmeni=None, pristup_token=None):
+def uloz_vysledek_kvizu(user_id, stav, uspesnost, body, doba, historie_odpovedi=None, host_jmeno=None, host_prijmeni=None, pristup_token=None, min_procento=None):
+    inicializace_db()  # sloupec min_procento musí existovat, i když je výsledek hosta první zápis po startu
     conn = get_db_connection()
     if not conn: return False
     cursor = None
     try:
         cursor = conn.cursor(buffered=True)
-        cursor.execute("INSERT INTO vysledky_kvizu (user_iduser, stav_testu, uspesnost, body, doba_trvani, host_jmeno, host_prijmeni, pristup_token) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
-                       (user_id, stav, uspesnost, body, doba, host_jmeno, host_prijmeni, pristup_token))
+        cursor.execute("INSERT INTO vysledky_kvizu (user_iduser, stav_testu, uspesnost, body, doba_trvani, host_jmeno, host_prijmeni, pristup_token, min_procento) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                       (user_id, stav, uspesnost, body, doba, host_jmeno, host_prijmeni, pristup_token, min_procento))
         vysledek_id = cursor.lastrowid
         if historie_odpovedi:
             for o in historie_odpovedi:

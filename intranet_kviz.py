@@ -7,6 +7,7 @@ import time
 import json
 import zipfile
 import asyncio
+import io
 from openpyxl.styles import PatternFill, Alignment
 from openpyxl.worksheet.table import Table, TableStyleInfo
 
@@ -84,16 +85,24 @@ SOUBORY_OKRUHU = {
 
 def get_max_questions(soubor):
     if not os.path.exists(soubor): return 0
-    try:
-        with open(soubor, 'r', encoding='utf-8', errors='ignore') as f:
-            return max(0, sum(1 for line in f if line.strip()) - 1)
-    except: return 0
+    try: return len(_nacti_csv(soubor))  # otázky, ne řádky — buňka s Enterem z Excelu má řádků víc
+    except Exception: return 0
 
 
 def _nacti_csv(soubor):
-    try: df = pd.read_csv(soubor, sep=';', encoding='utf-8')
-    except UnicodeDecodeError: df = pd.read_csv(soubor, sep=';', encoding='cp1250')
+    """Otázky z CSV (středník; UTF-8, jinak cp1250). Vadný soubor → ValueError s důvodem pro admina."""
+    # index_col=False: středník na konci řádku z Excelu jinak posune sloupce (text otázky skončí v indexu)
+    try: df = pd.read_csv(soubor, sep=';', encoding='utf-8', index_col=False)
+    except UnicodeDecodeError: df = pd.read_csv(soubor, sep=';', encoding='cp1250', index_col=False)
+    df = df.dropna(how='all')  # prázdné řádky „;;;;;“ z Excelu
     if len(df.columns) == 6: df.columns = ['OTÁZKA', 'A', 'B', 'C', 'D', 'správná odpověď']
+    if chybi := {'OTÁZKA', 'A', 'B', 'C', 'D', 'správná odpověď'} - set(df.columns):
+        raise ValueError(f"chybí sloupce {', '.join(sorted(chybi))} — čekám 6 sloupců oddělených středníkem: "
+                         "OTÁZKA;A;B;C;D;správná odpověď")
+    spatne = df[~df['správná odpověď'].astype(str).str.strip().str.upper().isin(['A', 'B', 'C', 'D'])]
+    if len(spatne):
+        raise ValueError(f"správná odpověď musí být A, B, C nebo D — v řádku {spatne.index[0] + 2} je "
+                         f"{spatne['správná odpověď'].iloc[0]!r}")
     return df
 
 
@@ -294,6 +303,7 @@ def _uzavri_test(klic: str, automaticky: bool = False, preruseno: bool = False,
     intranet_session.uvolni_relaci(zaznam.get('_login_token'))
     dokoncene_testy.insert(0, {'jmeno': v['jmeno'], 'cas_odevzdani': time.strftime('%H:%M:%S'), 'vysledek': v['stav'], 'skore': f"{v['body']}/{v['celkem']}", 'uspesnost': f"{v['proc']:.2f}%",
                                'mimo': _mimo_text(v['opusteni'], v['mimo_s']), 'poruseni': preruseno or v['opusteni'] > 0})
+    del dokoncene_testy[100:]  # Live Monitor stačí posledních 100 — překresluje je celé každých 5 s
     souhrn = f"{v['stav']}, {v['body']}/{v['celkem']} ({v['proc']:.2f} %), trvání {v['m']}m {v['s']}s"
     if v['opusteni']:
         souhrn += f", mimo test {v['opusteni']}× ({v['mimo_s']} s)"
@@ -310,7 +320,8 @@ def _zapis_vysledek(zaznam: dict, v: dict) -> bool:
     """Excel do Vysledky_Web + MySQL. Blokující — volat přes run.io_bound."""
     slozka = "Vysledky_Web"
     os.makedirs(slozka, exist_ok=True)
-    cesta = os.path.join(slozka, f"Vysledek_{v['jmeno']}_{time.strftime('%H-%M-%S')}.xlsx")
+    jmeno = re.sub(r'[^\w -]', '_', v['jmeno'])  # „/“ ve jméně by mířilo do neexistující složky
+    cesta = os.path.join(slozka, f"Vysledek_{jmeno}_{time.strftime('%H-%M-%S')}.xlsx")
     try:
         souhrn = {"Jméno": v['jmeno'], "Stav": v['stav'], "Úspěšnost": f"{v['proc']:.2f}%", "Bodů": f"{v['body']}/{v['celkem']}", "Trvání": f"{v['m']}m {v['s']}s"}
         if _kontrola_zapnuta() or v['opusteni']:
@@ -320,7 +331,8 @@ def _zapis_vysledek(zaznam: dict, v: dict) -> bool:
             df_s.to_excel(w, sheet_name='Souhrn', index=False)
             if v['historie']: pd.DataFrame(v['historie']).to_excel(w, sheet_name='Analýza', index=False)
             w.sheets['Souhrn']['B2'].fill = PatternFill(start_color="FF00FF00" if v['proc'] >= v['min_procento'] else "00E02319", fill_type="solid")
-    except Exception: pass
+    except Exception as e:
+        print(f"[kvíz] Zálohu výsledku {v['jmeno']} do Excelu nelze uložit: {e}")
 
     if not intranet_data.nacti_mysql().get("enabled"):
         return True
@@ -336,7 +348,18 @@ def _zapis_vysledek(zaznam: dict, v: dict) -> bool:
         host_prijmeni=zaznam['host_prijmeni'] if anonymni_host else None,
         # Vazba na zadavatele odkazu; u interního uživatele zůstane None.
         pristup_token=zaznam['pristup_token'],
+        min_procento=v['min_procento'],
     )
+
+
+def _splnil(v: dict) -> bool:
+    """Splnil uložený výsledek (uspesnost '85.00%') práh úspěšnosti?"""
+    prah = v.get('min_procento')
+    if prah is None:
+        # shortcut: výsledky uložené před sloupcem min_procento berou dnešní práh aktivní skupiny; po změně prahu je doplnit v DB
+        prah = config[config.get('aktivni_skupina', 'oz')]['min_procento_uspesnosti']
+    try: return float(str(v['uspesnost']).rstrip('%')) >= float(prah)
+    except (TypeError, ValueError): return False
 
 
 async def _uloz_vysledek(zaznam: dict, v: dict) -> bool:
@@ -385,6 +408,9 @@ def _zakladni_url() -> str:
 
 def kviz_host_odkaz(token: str) -> str:
     return f"{_zakladni_url()}/kviz/host/{token}"
+
+# Jméno si host píše sám a jde i do Excelu — text začínající „=“, „+“ nebo „@“ by tam byl vzorec.
+_JMENO_HOSTA = re.compile(r"[^\W\d_][\w .'-]*")
 
 @ui.page('/kviz/host/{token}')
 def kviz_host_page(token: str):
@@ -439,8 +465,8 @@ def kviz_host_page(token: str):
                 i_prijmeni = ui.input(label='Příjmení').props('outlined').classes('w-full')
 
                 def _potvrd():
-                    if not (i_jmeno.value or '').strip() or not (i_prijmeni.value or '').strip():
-                        ui.notify('Vyplňte jméno i příjmení.', type='negative', position='top'); return
+                    if not all(_JMENO_HOSTA.fullmatch((x or '').strip()) for x in (i_jmeno.value, i_prijmeni.value)):
+                        ui.notify('Vyplňte jméno i příjmení – jen písmena, mezera, tečka, apostrof nebo pomlčka.', type='negative', position='top'); return
                     if not intranet_data.uloz_jmeno_hosta(token, i_jmeno.value, i_prijmeni.value):
                         ui.notify('Odkaz mezitím propadl. Požádejte o nový.', type='negative', position='top'); return
                     ui.navigate.to('/kviz')
@@ -1003,14 +1029,13 @@ def index_page(client: Client):
                             cur.close()
                     finally:
                         if conn: conn.close()
-                    os.makedirs('Exporty_Kviz', exist_ok=True)
-                    cesta = os.path.join('Exporty_Kviz', f"Hoste_Kviz_{time.strftime('%Y%m%d_%H%M%S')}.xlsx")
-                    with pd.ExcelWriter(cesta, engine='openpyxl') as w:
+                    buf = io.BytesIO()  # rovnou ke stažení — na serveru nezůstanou osobní údaje
+                    with pd.ExcelWriter(buf, engine='openpyxl') as w:
                         df.to_excel(w, sheet_name='Výsledky', index=False)
                         if odpovedi: pd.DataFrame(odpovedi).to_excel(w, sheet_name='Analýza', index=False)
-                    return cesta
+                    return buf.getvalue()
                 try:
-                    ui.download(await asyncio.to_thread(_soubor))
+                    ui.download.content(await asyncio.to_thread(_soubor), f"Hoste_Kviz_{time.strftime('%Y%m%d_%H%M%S')}.xlsx")
                     intranet_logger.log_activity(user_name, 'Kvíz', 'Stažen export výsledků hostovských přístupů')
                 except Exception as e:
                     ui.notify(f'Chyba při exportu: {e}', type='negative', position='top')
@@ -1285,7 +1310,14 @@ def index_page(client: Client):
                                                 obsah = await cteni if asyncio.iscoroutine(cteni) else cteni
                                             if obsah is None:
                                                 return ui.notify('CHYBA VERZE: Nelze načíst data souboru.', type='negative', position='top')
-                                            with open(cilovy_soubor, 'wb') as f: f.write(obsah)
+                                            # Přes .tmp: vadný soubor nepřepíše platný a test nenačte napůl zapsaný.
+                                            tmp = cilovy_soubor + '.tmp'
+                                            with open(tmp, 'wb') as f: f.write(obsah)
+                                            try: _nacti_csv(tmp)
+                                            except Exception as chyba:
+                                                os.remove(tmp)
+                                                return ui.notify(f'Soubor nenahrán: {chyba}', type='negative', position='top')
+                                            os.replace(tmp, cilovy_soubor)
                                             ui.notify(f'Soubor {cilovy_soubor} byl úspěšně nahrán!', type='positive', position='top')
                                         except Exception as err:
                                             ui.notify(f'Chyba: {err}', type='negative', position='top')
@@ -1441,22 +1473,25 @@ def index_page(client: Client):
                     ui.label(f'Úspěšnost: {uspesnost:.2f} % (Požadováno {min_usp} %)').classes(f'text-4xl font-bold mb-4 {barva} skryt-pri-tisku')
                     ui.label(f'Získané body: {v["body"]} z {celkem}').classes('text-3xl mb-12 text-gray-600 font-bold skryt-pri-tisku')
 
-                    with ui.dialog().props('maximized transition-show="slide-up" transition-hide="slide-down"') as vysledky_dlg:
-                        with ui.card().classes('w-full h-full max-w-full m-0 p-8 bg-white overflow-y-auto'):
-                            ui.label('Zkušební protokol - Výsledek testu').classes('text-4xl font-bold mb-6 text-center text-gray-800')
+                    # Jen s právem na výsledky: NiceGUI posílá do prohlížeče i zavřený dialog,
+                    # bez podmínky by šly správné odpovědi přečíst v DevTools.
+                    if ma_pristup_k_vysledkum:
+                        with ui.dialog().props('maximized transition-show="slide-up" transition-hide="slide-down"') as vysledky_dlg:
+                            with ui.card().classes('w-full h-full max-w-full m-0 p-8 bg-white overflow-y-auto'):
+                                ui.label('Zkušební protokol - Výsledek testu').classes('text-4xl font-bold mb-6 text-center text-gray-800')
 
-                            df_s = [{"Jméno": v['jmeno'], "Stav": v['stav'], "Úspěšnost": f"{v['proc']:.2f}%", "Bodů": f"{v['body']}/{celkem}", "Trvání": f"{v['m']}m {v['s']}s"}]
-                            cols_s = [{'name': c, 'label': c, 'field': c, 'align': 'left'} for c in df_s[0].keys()]
-                            ui.table(columns=cols_s, rows=df_s).classes('w-full mb-8 shadow-sm text-lg')
+                                df_s = [{"Jméno": v['jmeno'], "Stav": v['stav'], "Úspěšnost": f"{v['proc']:.2f}%", "Bodů": f"{v['body']}/{celkem}", "Trvání": f"{v['m']}m {v['s']}s"}]
+                                cols_s = [{'name': c, 'label': c, 'field': c, 'align': 'left'} for c in df_s[0].keys()]
+                                ui.table(columns=cols_s, rows=df_s).classes('w-full mb-8 shadow-sm text-lg')
 
-                            ui.label('Analýza odpovědí').classes('text-3xl font-bold mb-4 text-gray-800')
-                            if v['historie']:
-                                cols_a = [{'name': c, 'label': c, 'field': c, 'align': 'left'} for c in v['historie'][0].keys()]
-                                ui.table(columns=cols_a, rows=v['historie']).classes('w-full mb-8 shadow-sm text-base')
+                                ui.label('Analýza odpovědí').classes('text-3xl font-bold mb-4 text-gray-800')
+                                if v['historie']:
+                                    cols_a = [{'name': c, 'label': c, 'field': c, 'align': 'left'} for c in v['historie'][0].keys()]
+                                    ui.table(columns=cols_a, rows=v['historie']).classes('w-full mb-8 shadow-sm text-base')
 
-                            with ui.row().classes('w-full justify-center mt-8 skryt-pri-tisku gap-4'):
-                                ui.button('Zavřít výsledky', on_click=vysledky_dlg.close).classes('bg-gray-500 hover:bg-gray-600 text-white px-8 h-14 text-lg font-bold shadow-md')
-                                ui.button('🖨️ Vytisknout', on_click=lambda: ui.run_javascript('window.print()')).classes('bg-orange-500 hover:bg-orange-600 text-white font-bold px-8 h-14 text-lg shadow-md ml-4')
+                                with ui.row().classes('w-full justify-center mt-8 skryt-pri-tisku gap-4'):
+                                    ui.button('Zavřít výsledky', on_click=vysledky_dlg.close).classes('bg-gray-500 hover:bg-gray-600 text-white px-8 h-14 text-lg font-bold shadow-md')
+                                    ui.button('🖨️ Vytisknout', on_click=lambda: ui.run_javascript('window.print()')).classes('bg-orange-500 hover:bg-orange-600 text-white font-bold px-8 h-14 text-lg shadow-md ml-4')
 
                     with ui.row().classes('gap-4 mt-8'):
                         if not je_host:
@@ -1665,10 +1700,10 @@ def vykresli_vystup_kviz(user_name, vsechna_prava):
     try:
         cursor = conn.cursor(dictionary=True)
         if "vse" in vsechna_prava or "vystup_vse" in vsechna_prava:
-            cursor.execute("SELECT v.id, COALESCE(u.name, v.host_jmeno) AS name, COALESCE(u.surname, v.host_prijmeni) AS surname, v.stav_testu, v.uspesnost, v.body, v.doba_trvani, v.datum FROM vysledky_kvizu v LEFT JOIN user u ON v.user_iduser = u.iduser ORDER BY v.datum DESC")
+            cursor.execute("SELECT v.id, COALESCE(u.name, v.host_jmeno) AS name, COALESCE(u.surname, v.host_prijmeni) AS surname, v.stav_testu, v.uspesnost, v.min_procento, v.body, v.doba_trvani, v.datum FROM vysledky_kvizu v LEFT JOIN user u ON v.user_iduser = u.iduser ORDER BY v.datum DESC")
         else:
             u_id = app.storage.user.get('user_id')  # ne podle jména — jmenovci by viděli cizí výsledky
-            cursor.execute("SELECT v.id, u.name, u.surname, v.stav_testu, v.uspesnost, v.body, v.doba_trvani, v.datum FROM vysledky_kvizu v JOIN user u ON v.user_iduser = u.iduser WHERE v.user_iduser = %s ORDER BY v.datum DESC", (u_id,))
+            cursor.execute("SELECT v.id, u.name, u.surname, v.stav_testu, v.uspesnost, v.min_procento, v.body, v.doba_trvani, v.datum FROM vysledky_kvizu v JOIN user u ON v.user_iduser = u.iduser WHERE v.user_iduser = %s ORDER BY v.datum DESC", (u_id,))
 
         vysledky = cursor.fetchall()
         cursor.close()
@@ -1736,7 +1771,7 @@ def vykresli_vystup_kviz(user_name, vsechna_prava):
         zac = (strana - 1) * NA_STRANU
 
         for v in vysledky[zac:zac + NA_STRANU]:
-            barva = 'border-green-500 bg-green-50' if v['stav_testu'] == 'Úspěšný' else 'border-red-500 bg-red-50'
+            barva = 'border-green-500 bg-green-50' if _splnil(v) else 'border-red-500 bg-red-50'
             with ui.row().classes(f'w-full justify-between items-center p-4 mb-4 border-l-8 shadow-sm rounded {barva}'):
                 with ui.column().classes('gap-1'):
                     ui.label(f"{v['name']} {v['surname']}").classes('font-bold text-xl text-gray-800')
@@ -1758,12 +1793,12 @@ def vykresli_vystup_kviz(user_name, vsechna_prava):
                                 cursor.close()
                             finally:
                                 if conn: conn.close()
-                            os.makedirs("Exporty_Kviz", exist_ok=True)
                             bezpecne_jmeno = f"{v_data['name']}_{v_data['surname']}".replace(" ", "_")
                             format_data = v_data['datum'].strftime('%Y%m%d_%H%M%S')
-                            cesta = os.path.join("Exporty_Kviz", f"Vysledek_{bezpecne_jmeno}_{format_data}.xlsx")
+                            nazev = f"Vysledek_{bezpecne_jmeno}_{format_data}.xlsx"
+                            buf = io.BytesIO()  # rovnou ke stažení — na serveru nezůstanou osobní údaje
                             df_s = pd.DataFrame([{"Jméno": f"{v_data['name']} {v_data['surname']}", "Stav": v_data['stav_testu'], "Úspěšnost": v_data['uspesnost'], "Bodů": v_data['body'], "Trvání": v_data['doba_trvani']}])
-                            with pd.ExcelWriter(cesta, engine='openpyxl') as w:
+                            with pd.ExcelWriter(buf, engine='openpyxl') as w:
                                 df_s.to_excel(w, sheet_name='Souhrn', index=False)
                                 # Souhrn: šířka sloupců podle nejdelšího textu (celé jméno), tisk A4 na šířku jako Analýza
                                 ws_s = w.sheets['Souhrn']
@@ -1789,12 +1824,12 @@ def vykresli_vystup_kviz(user_name, vsechna_prava):
                                     ws.sheet_properties.pageSetUpPr.fitToPage = True
                                     ws.page_setup.fitToWidth, ws.page_setup.fitToHeight = 1, 0
                                     ws.print_title_rows = '1:1'
-                                barva_fill = "FF00FF00" if v_data['stav_testu'] == 'Úspěšný' else "00E02319"
+                                barva_fill = "FF00FF00" if _splnil(v_data) else "00E02319"
                                 w.sheets['Souhrn']['B2'].fill = PatternFill(start_color=barva_fill, fill_type="solid")
-                            return cesta
+                            return buf.getvalue(), nazev
                         try:
-                            cesta_k_souboru = await asyncio.to_thread(_zpracuj_excel)
-                            ui.download(cesta_k_souboru)
+                            obsah, nazev = await asyncio.to_thread(_zpracuj_excel)
+                            ui.download.content(obsah, nazev)
                             intranet_logger.log_activity(user_name, "Kvíz", f"Stažen detailní export výsledku pro: {v_data['name']} {v_data['surname']}")
                         except Exception as e: ui.notify(f'Chyba při tvorbě Excelu: {e}', type='negative')
                     ui.menu_item('Stáhnout Excel', stahni_excel)

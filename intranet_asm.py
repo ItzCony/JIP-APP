@@ -460,6 +460,14 @@ def inicializace_asm_db():
                 obrat_3m DOUBLE
             ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
         """)
+        # Číselník prodejních kanálů: Id (= asm_kontakty.id_kontakt) → Popis, Pr.kanál
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS asm_ciselnik_kanalu (
+                id VARCHAR(40) PRIMARY KEY,
+                popis VARCHAR(255),
+                pr_kanal VARCHAR(40)
+            ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
+        """)
         # Log nahrávek číselníků
         cur.execute("""
             CREATE TABLE IF NOT EXISTS asm_import (
@@ -1021,16 +1029,53 @@ def _parse_gist(raw_bytes):
     return out["ic8"], out["ic10"]
 
 
+def _parse_ciselnik_kanalu(raw_bytes):
+    """„prodejní kanály … číselník" (.xlsx) → [(id, popis, pr_kanal)]. Sloupce dle
+    hlavičky „Id", „Popis", „Pr. kanál" (pořadí libovolné)."""
+    out, sl = {}, None
+    for vals in _iter_sheet_rows(raw_bytes):
+        norm = [_norm_hlavicka(v).replace(".", "").replace(" ", "") for v in vals]
+        if sl is None:
+            if {"id", "popis", "prkanal"} <= set(norm):
+                sl = [norm.index(k) for k in ("id", "popis", "prkanal")]
+            continue
+        h = [str(vals[i]).strip() if i < len(vals) and vals[i] is not None else ""
+             for i in sl]
+        if h[0]:
+            out[h[0].upper()[:40]] = (h[0].upper()[:40], h[1][:255], h[2][:40])
+    if sl is None:
+        raise ValueError("v číselníku chybí hlavička Id / Popis / Pr. kanál")
+    return list(out.values())
+
+
+def ciselnik_kanalu() -> dict:
+    """{ID: (popis, pr_kanal)} z asm_ciselnik_kanalu; při chybě {}. Blokující."""
+    conn = intranet_data.get_db_connection()
+    if not conn:
+        return {}
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT id, popis, pr_kanal FROM asm_ciselnik_kanalu")
+        return {r[0].upper(): (r[1] or "", r[2] or "") for r in cur.fetchall()}
+    except Exception as e:
+        print(f"[asm] ciselnik_kanalu: {e}")
+        return {}
+    finally:
+        conn.close()
+
+
 def _importuj_sync(dealer_raw, dealer_name, kontakty_raw, kontakty_name, user_name,
-                   gist_raw=None, gist_name="", kontakty_oz_raw=None, kontakty_oz_name=""):
+                   gist_raw=None, gist_name="", kontakty_oz_raw=None, kontakty_oz_name="",
+                   ciselnik_raw=None):
     """Plná náhrada vybraných číselníků. Lze nahrát jeden i víc najednou.
     Vrací (pocet_dealer, pocet_kontakty, pocet_obrat, chyba|None)."""
-    if not dealer_raw and not kontakty_raw and not gist_raw and not kontakty_oz_raw:
+    if not (dealer_raw or kontakty_raw or gist_raw or kontakty_oz_raw or ciselnik_raw):
         return 0, 0, 0, "Nevybrán žádný soubor k importu."
 
     dealer_rows = None
     kontakt_rows = None
     kontakt_oz_rows = None
+    ciselnik_rows = None
     gist_map = None
     gist_map_ic10 = None
     try:
@@ -1040,6 +1085,8 @@ def _importuj_sync(dealer_raw, dealer_name, kontakty_raw, kontakty_name, user_na
             kontakt_rows = _parse_kontakty(kontakty_raw)
         if kontakty_oz_raw:
             kontakt_oz_rows = _parse_kontakty_oz(kontakty_oz_raw)
+        if ciselnik_raw:
+            ciselnik_rows = _parse_ciselnik_kanalu(ciselnik_raw)
         if gist_raw:
             gist_map, gist_map_ic10 = _parse_gist(gist_raw)
     except Exception as e:
@@ -1077,6 +1124,11 @@ def _importuj_sync(dealer_raw, dealer_name, kontakty_raw, kontakty_name, user_na
                 "%(k_mesto)s,%(k_psc)s,%(dealer)s,%(id_kontakt)s,%(prodejni_doba)s,"
                 "%(limit_salda)s,%(splatnost1)s,%(splatnost2)s,%(typ_platice)s)",
                 kontakt_oz_rows)
+        if ciselnik_rows is not None:
+            cur.execute("DELETE FROM asm_ciselnik_kanalu")
+            cur.executemany(
+                "INSERT INTO asm_ciselnik_kanalu (id, popis, pr_kanal) VALUES (%s,%s,%s)",
+                ciselnik_rows)
         if gist_map is not None:
             cur.execute("DELETE FROM asm_obrat")
             gist_rows = [(ico, v.get("obrat_1m"), v.get("obrat_3m"))
@@ -4140,13 +4192,13 @@ async def _precti_upload(e, up, reset=True):
     return raw, name
 
 
-def _pocet_kontakty_oz() -> int:
+def _pocet_radku(tabulka) -> int:
     conn = intranet_data.get_db_connection()
     if not conn:
         return 0
     try:
         cur = conn.cursor()
-        cur.execute("SELECT COUNT(*) FROM asm_kontakty_oz")
+        cur.execute(f"SELECT COUNT(*) FROM {tabulka}")   # tabulka jen z kódu, ne od uživatele
         n = cur.fetchone()[0]
         cur.close()
         return n
@@ -4160,16 +4212,18 @@ def _panel_data(user_name, po_importu):
     """Import číselníků ASM — volá Analytické oddělení → Import; po_importu překreslí panel."""
     drzeny = {"dealer_raw": None, "dealer_name": "", "kontakty_raw": None, "kontakty_name": "",
               "gist_raw": None, "gist_name": "",
-              "kontakty_oz_raw": None, "kontakty_oz_name": ""}
+              "kontakty_oz_raw": None, "kontakty_oz_name": "", "ciselnik_raw": None}
     pd, pk, po = pocty_v_db()
-    pk_oz = _pocet_kontakty_oz()
+    pk_oz = _pocet_radku("asm_kontakty_oz")
+    pc = _pocet_radku("asm_ciselnik_kanalu")
     posl = posledni_import()
     with ui.card().classes("w-full max-w-3xl p-6 rounded-2xl shadow-lg"):
         ui.label("Import dat").classes("text-2xl font-bold text-gray-800")
         ui.label("Nahrajte „Dealer“ (.xlsx), „Kontaktní údaje VO“ (.xlsx) a/nebo "
                  "„GIST_obrat zakaznik“ (.xlsx). Stačí jen některý. Nahraný číselník se "
                  "kompletně nahradí. Dealer + Kontakty obvykle týdně (pátek), "
-                 "GIST obraty na začátku měsíce (za měsíc předchozí).") \
+                 "GIST obraty na začátku měsíce (za měsíc předchozí). Číselník prodejních "
+                 "kanálů (Id / Popis / Pr. kanál) při jeho změně.") \
             .classes("text-sm text-gray-500 mb-3")
 
         with ui.column().classes("w-full bg-slate-50 border border-slate-200 "
@@ -4180,6 +4234,7 @@ def _panel_data(user_name, po_importu):
             ui.label(f"📇 Kontaktní údaje VO (nový – limity/splatnosti): {pk} záznamů")
             ui.label(f"📇 Kontaktní údaje – Změna OZ (původní): {pk_oz} záznamů")
             ui.label(f"📈 Obraty zákazníků (GIST): {po} záznamů")
+            ui.label(f"🏷️ Číselník prodejních kanálů: {pc} záznamů")
             if posl:
                 ui.label(f"Poslední import: {_dt_cz(posl.get('kdy'))} · {posl.get('uzivatel') or ''}") \
                     .classes("text-gray-400")
@@ -4190,11 +4245,13 @@ def _panel_data(user_name, po_importu):
             casti = [s for s, v in (("Dealer", drzeny["dealer_raw"]),
                                     ("Kontakty", drzeny["kontakty_raw"]),
                                     ("Kontakty Změna OZ", drzeny["kontakty_oz_raw"]),
-                                    ("GIST obraty", drzeny["gist_raw"])) if v]
+                                    ("GIST obraty", drzeny["gist_raw"]),
+                                    ("Číselník kanálů", drzeny["ciselnik_raw"])) if v]
             stav.text = ("K importu: " + " + ".join(casti)) if casti \
                 else "Vyberte soubor k importu."
             btn.set_enabled(bool(drzeny["dealer_raw"] or drzeny["kontakty_raw"]
-                                 or drzeny["kontakty_oz_raw"] or drzeny["gist_raw"]))
+                                 or drzeny["kontakty_oz_raw"] or drzeny["gist_raw"]
+                                 or drzeny["ciselnik_raw"]))
 
         async def _on_dealer(e):
             raw, name = await _precti_upload(e, up_dealer)
@@ -4220,6 +4277,12 @@ def _panel_data(user_name, po_importu):
                 drzeny["kontakty_oz_raw"], drzeny["kontakty_oz_name"] = raw, name
                 _aktualizuj()
 
+        async def _on_ciselnik(e):
+            raw, _ = await _precti_upload(e, up_ciselnik)
+            if raw is not None:
+                drzeny["ciselnik_raw"] = raw
+                _aktualizuj()
+
         with ui.row().classes("w-full gap-4 flex-wrap"):
             with ui.column().classes("flex-1 min-w-64"):
                 ui.label("Dealer (.xlsx)").classes("text-xs font-semibold text-gray-500")
@@ -4243,12 +4306,19 @@ def _panel_data(user_name, po_importu):
                 up_gist = ui.upload(on_upload=_on_gist, auto_upload=True,
                                     max_file_size=80_000_000, label="Vybrat .xlsx") \
                     .props("accept=.xlsx").classes("w-full")
+            with ui.column().classes("flex-1 min-w-64"):
+                ui.label("Číselník prodejních kanálů (.xlsx)") \
+                    .classes("text-xs font-semibold text-gray-500")
+                up_ciselnik = ui.upload(on_upload=_on_ciselnik, auto_upload=True,
+                                        max_file_size=20_000_000, label="Vybrat .xlsx") \
+                    .props("accept=.xlsx").classes("w-full")
         spin = ui.spinner(size="lg").classes("text-blue-600")
         spin.set_visibility(False)
 
         async def _import_click():
             if not (drzeny["dealer_raw"] or drzeny["kontakty_raw"]
-                    or drzeny["kontakty_oz_raw"] or drzeny["gist_raw"]):
+                    or drzeny["kontakty_oz_raw"] or drzeny["gist_raw"]
+                    or drzeny["ciselnik_raw"]):
                 ui.notify("Vyberte alespoň jeden soubor.", type="warning")
                 return
             btn.set_enabled(False)
@@ -4259,7 +4329,8 @@ def _panel_data(user_name, po_importu):
                     _importuj_sync, drzeny["dealer_raw"], drzeny["dealer_name"],
                     drzeny["kontakty_raw"], drzeny["kontakty_name"], user_name,
                     drzeny["gist_raw"], drzeny["gist_name"],
-                    drzeny["kontakty_oz_raw"], drzeny["kontakty_oz_name"])
+                    drzeny["kontakty_oz_raw"], drzeny["kontakty_oz_name"],
+                    drzeny["ciselnik_raw"])
             finally:
                 spin.set_visibility(False)
             if err:
@@ -4270,7 +4341,7 @@ def _panel_data(user_name, po_importu):
                 ui.notify(f"Import OK — {pd2} dealerů, {pk2} kontaktů, {po2} obratů.",
                           type="positive", position="top-right", timeout=6000)
                 drzeny["dealer_raw"] = drzeny["kontakty_raw"] = None
-                drzeny["kontakty_oz_raw"] = drzeny["gist_raw"] = None
+                drzeny["kontakty_oz_raw"] = drzeny["gist_raw"] = drzeny["ciselnik_raw"] = None
                 po_importu()
 
         with ui.row().classes("w-full justify-end mt-3"):

@@ -1011,6 +1011,9 @@ def vykresli(user_name: str):
         cesta = _cesta(nazev)
         mt = _mtime(cesta)
         with ui.row().classes('w-full items-center gap-x-2 gap-y-1 mb-3 flex-wrap'):
+            if mt:      # čas souboru — mění ho nahrání i úprava řádku
+                ui.label(f'Aktualizováno {datetime.datetime.fromtimestamp(mt):%d.%m.%Y %H:%M}') \
+                    .classes('text-sm font-semibold text-emerald-700')
             ui.space()
             if mt:
                 ui.button('Stáhnout', icon='download',

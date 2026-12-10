@@ -8,8 +8,9 @@ Kdo co smí (role se dědí do podsložek, platí ta vyšší):
     zakládá sekce, přiděluje přístup ke složkám (role správce / čtenář, našeptávač
     uživatelů), vidí historii změn a může odpojit uživatele od otevřeného souboru.
   * Správce složky v ní a pod ní nahrává, upravuje v Office, maže, přesouvá
-    (i přetažením myší), zakládá podsložky, píše popis složky a zamyká soubory,
-    které sám nahrál. Přidělenou složku samotnou smaže / přesune jen administrátor.
+    (i přetažením myší), zakládá podsložky, píše popis složky, zamyká soubory,
+    které sám nahrál, a řídí přístup k podsložkám. Přidělenou složku samotnou smaže /
+    přesune a přístup k ní řídí jen administrátor.
   * Čtenář složku prochází, stahuje a dokumenty Office otevírá jen pro čtení.
   * Cesta k přiděleným složkám se zviditelní sama a je jen průchozí: v nadřazené
     složce vidí každý jen svou větev — ne sourozence (Novák nevidí Novotného) ani soubory.
@@ -249,6 +250,12 @@ def _smi_menit_slozku(slozky, spravovane, admin, sid) -> bool:
     """Složku samotnou (ne jen její obsah) přesune / smaže administrátor, nebo správce
     nadřazené složky — přidělenou složku ani sekci tedy správce nesmaže."""
     return sid in slozky and (admin or slozky[sid]['parent_id'] in spravovane)
+
+
+def _ridi_pristup(user_id, admin, sid) -> bool:
+    """Přístup ke složce řídí, kdo ji smí přesunout / smazat — čerstvě z DB."""
+    slozky, _, spravovane, _ = _viditelne(user_id, admin)
+    return _smi_menit_slozku(slozky, spravovane, admin, sid)
 
 
 def ma_pristup_k_modulu(user_id, prava) -> bool:
@@ -1815,11 +1822,11 @@ _MENU_SLOZKY = r'''
   <q-item-section avatar><q-icon name="drive_file_move" /></q-item-section>
   <q-item-section>Přesunout…</q-item-section>
 </q-item>
+<q-item v-if="X.muze" clickable v-close-popup @click="EMIT('akce', {a: 'pristup', k: KLIC})">
+  <q-item-section avatar><q-icon name="manage_accounts" /></q-item-section>
+  <q-item-section>Řízení přístupu</q-item-section>
+</q-item>
 <template v-if="X.admin">
-  <q-item clickable v-close-popup @click="EMIT('akce', {a: 'pristup', k: KLIC})">
-    <q-item-section avatar><q-icon name="manage_accounts" /></q-item-section>
-    <q-item-section>Řízení přístupu</q-item-section>
-  </q-item>
   <q-item clickable v-close-popup @click="EMIT('akce', {a: 'historie', k: KLIC})">
     <q-item-section avatar><q-icon name="history" /></q-item-section>
     <q-item-section>Historie změn</q-item-section>
@@ -2421,10 +2428,10 @@ async def vykresli(user_id, user_name, vsechna_prava):
             dialog_nova_slozka(slozka)
         elif a in ('zamkni', 'odemkni') and soubor and soubor['zamknout' if a == 'zamkni' else 'odemknout']:
             await zamkni(soubor, a == 'zamkni')
+        elif a == 'pristup' and slozka:
+            await dialog_pristupu(slozka)       # oprávnění ověří sám
         elif not admin:
             return
-        elif a == 'pristup' and slozka:
-            await dialog_pristupu(slozka)
         elif a == 'historie' and slozka:
             await dialog_historie(_cesta_text(_cesta(st['mapa'], slozka['id'])), slozka_id=slozka['id'])
         elif a == 'historie' and soubor:
@@ -2796,8 +2803,9 @@ async def vykresli(user_id, user_name, vsechna_prava):
         dlg.open()
 
     async def dialog_pristupu(s):
-        """Řízení přístupu ke složce (jen administrátor): kdo v ní je čtenář a kdo správce."""
-        if not admin or not s:
+        """Řízení přístupu ke složce (administrátor, správce nadřazené složky): kdo v ní
+        je čtenář a kdo správce."""
+        if not s or not await db(_ridi_pristup, user_id, admin, s['id']):
             return
         sid = s['id']
         cesta_txt = _cesta_text(_cesta(st['mapa'], sid))
@@ -2829,7 +2837,8 @@ async def vykresli(user_id, user_name, vsechna_prava):
                             ui.label(_jmeno_uctu(r)).classes('text-sm text-gray-800 truncate')
                             zdedeno = f" · zděděno ze složky „{r['zdedeno']}“" if r['zdedeno'] else ''
                             ui.label(f"{r['email'] or ''}{zdedeno}").classes('text-xs text-gray-500 truncate')
-                        if r['zdedeno'] or r['role'] not in _ROLE_VOLBY:
+                        # Vlastní roli nemění nikdo sám — povýšený záznam by přežil odebrání správy výš.
+                        if r['zdedeno'] or r['user_id'] == user_id or r['role'] not in _ROLE_VOLBY:
                             ui.label(_ROLE.get(r['role'], r['role'])).classes('du-role text-sm text-gray-500')
                         else:
                             ui.select(dict(_ROLE_VOLBY), value=r['role'],
@@ -2845,10 +2854,11 @@ async def vykresli(user_id, user_name, vsechna_prava):
 
         def napovez(text):
             """Našeptávač: aktivní účty podle jména / e-mailu (od dvou znaků), bez těch,
-            kdo už do složky přístup mají přímo."""
+            kdo už do složky přístup mají přímo, a bez sebe — vlastní záznam by přežil
+            odebrání správy nadřazené složky."""
             text = str(text or '')
             hledat = len(_abc(text).strip()) >= 2
-            vynech = {r['user_id'] for r in stav['radky'] if not r['zdedeno']}
+            vynech = {r['user_id'] for r in stav['radky'] if not r['zdedeno']} | {user_id}
             stav['shody'] = _napoveda(uzivatele, text, vynech) if hledat else []
             napoveda.clear()
             with napoveda:
@@ -2896,7 +2906,18 @@ async def vykresli(user_id, user_name, vsechna_prava):
             okno.on('hide', okno.delete)
             okno.open()
 
+        async def smi():
+            """Oprávnění znovu z DB před každou změnou — mohlo mezitím zaniknout."""
+            ok = await db(_ridi_pristup, user_id, admin, sid)
+            if ok is False:
+                zprava('Přístup k této složce už řídit nemůžete.', 'negative')
+                dlg.close()
+                await obnov()
+            return bool(ok)
+
         async def pridej(u, nova):
+            if not await smi():
+                return
             nova = nova if nova in _ROLE_VOLBY else ROLE_CTENAR
             jmeno = _jmeno_uctu(u)
             r = await db(_pridej_pristup, sid, u['iduser'], user_name, nova)
@@ -2924,7 +2945,7 @@ async def vykresli(user_id, user_name, vsechna_prava):
         async def zmen_roli(r, nova):
             if nova == r['role'] or nova not in _ROLE_VOLBY:
                 return
-            if await db(_nastav_roli, sid, r['user_id'], nova) is None:
+            if not await smi() or await db(_nastav_roli, sid, r['user_id'], nova) is None:
                 return
             intranet_logger.log_activity(user_name, _LOG, f'Změněna role v „{cesta_txt}“: '
                                                           f'{_jmeno_uctu(r)} → {_ROLE[nova].lower()}')
@@ -2932,7 +2953,7 @@ async def vykresli(user_id, user_name, vsechna_prava):
             await nacti()
 
         async def odeber(r):
-            if await db(_odeber_pristup, sid, r['user_id']) is None:
+            if not await smi() or await db(_odeber_pristup, sid, r['user_id']) is None:
                 return
             intranet_logger.log_activity(user_name, _LOG, f'Odebrán přístup do „{cesta_txt}“: {_jmeno_uctu(r)}')
             await nacti()
@@ -3178,6 +3199,10 @@ if __name__ == '__main__':
     assert viditelnost(r, {2: S, 4: C}) == ({2, 3, 4, 5, 6}, {2, 3, 4, 5, 6}, {1})    # platí vyšší role
     assert _podstrom(r, [3]) == {3, 4, 5, 6} and _podstrom(r, [99]) == set()
     assert _predci(r, 6) == [4, 3, 2, 1] and _predci({1: 2, 2: 1}, 1) == [2, 1]     # cyklus nezacyklí
+    # Přesun / smazání / řízení přístupu: správce Nákupčího (3) smí podsložky, Nákupčího samotného ne.
+    _sl = {i: {'parent_id': p} for i, p in r.items()}
+    assert [_smi_menit_slozku(_sl, {3, 4, 5, 6}, False, i) for i in (3, 4, 6, 99)] == [False, True, True, False]
+    assert _smi_menit_slozku(_sl, set(), True, 1) and not _smi_menit_slozku(_sl, set(), True, 99)
     # Uživatel spravuje Nákupčího (3): ASM a Obchod jsou jen cesta, Nováka smí přesunout, Nákupčího ne.
     _strom = [{'id': i, 'parent_id': p, 'nazev': n, 'plny': i >= 3, 'sprava': i >= 3, 'muze': i >= 4}
               for i, p, n in ((1, None, 'ASM'), (2, 1, 'Obchod'), (3, 2, 'Nákupčí'), (4, 3, 'Novák'))]

@@ -4,9 +4,10 @@ Spouští převzatý skript kpi_final.py (Serhii, KPI_Final.py) nad sdílenou sl
 a nabízí výstupy ke stažení. Logika skriptu se nepřepisuje — výstupy zůstávají 1:1,
 aplikace mu jen podstrčí konfiguraci (kpi.ini) a složku pro výstupy.
 
-* Vstupy (SLK, Karty k …, Nedodávky_VO_dodavatel …, Kontaktní údaje …, SHELL na
-  protažení …, ceníky Gastro) leží ve sdílené složce z proměnné `JIPKA_KPI_SLOZKA`;
-  skript si v ní sám najde nejnovější soubory podle masek.
+* Vstupy (SLK, Nedodávky_VO_dodavatel …, SHELL na protažení …, ceníky Gastro)
+  leží ve sdílené složce z proměnné `JIPKA_KPI_SLOZKA`; skript si v ní sám najde
+  nejnovější soubory podle masek. Karty zboží (lupa_karta) a kontakty Změna OZ
+  (asm_kontakty_oz) čte z DB — plní je importy v Analytickém oddělení a ASM.
 * Každý běh má vlastní složku KPI/<YYYY-MM-DD_HHMMSS>/ se souhrn_python.xlsx,
   Dodavately/…, KPI.log a stav.json. Drží se posledních POCET_BEHU běhů.
 * Výpočet běží na pozadí: vedlejší vlákno pustí skript jako samostatný proces
@@ -234,8 +235,6 @@ _STITKY = {
     'chyba':    ('Selhalo', 'red'),
     None:       ('Přerušeno', 'grey'),
 }
-_IKONY = {'OK': ('check_circle', 'green'), 'WARN': ('warning', 'orange'),
-          'FAIL': ('cancel', 'red')}
 
 
 def _vykresli_async(refreshable, nazev: str):
@@ -314,7 +313,7 @@ def vykresli(user_name: str):
         if not seznam:
             ui.label('Zatím žádný výpočet.').classes('text-gray-400')
             return
-        for i, beh in enumerate(seznam):
+        for beh in seznam:
             soubory = await asyncio.to_thread(vystupy, beh['slozka'])
             text, barva = _STITKY.get(beh.get('vysledek'), _STITKY[None])
             with ui.card().classes('w-full'):
@@ -325,7 +324,7 @@ def vykresli(user_name: str):
                         ui.label(f'spustil {beh["kdo"]}').classes('text-sm text-gray-500')
                     ui.space()
                     if soubory:
-                        ui.button('Stáhnout vše (ZIP)', icon='folder_zip',
+                        ui.button('Stáhnout vše', icon='folder_zip',
                                   on_click=lambda _e, s=beh['slozka']: _stahnout_zip(s)) \
                             .props('color=green no-caps dense')
                     log = os.path.join(beh['slozka'], 'KPI.log')
@@ -338,22 +337,10 @@ def vykresli(user_name: str):
                     ui.label(beh['chyba']).classes('text-red-600 text-sm')
                 with ui.row().classes('w-full gap-2 flex-wrap'):
                     for rel in soubory:
-                        ui.button(rel.replace(os.sep, ' / '), icon='download',
+                        ui.button(os.path.splitext(os.path.basename(rel))[0].removeprefix('KPI_'), icon='download',
                                   on_click=lambda _e, c=os.path.join(beh['slozka'], rel):
                                       ui.download.file(c, os.path.basename(c))) \
                             .props('color=green outline no-caps dense')
-                kontroly = beh.get('kontroly') or []
-                if kontroly:
-                    pocty = {s: sum(1 for k, _ in kontroly if k == s) for s in _IKONY}
-                    with ui.expansion(f'Kontroly — OK {pocty["OK"]} · WARN {pocty["WARN"]} '
-                                      f'· FAIL {pocty["FAIL"]}', icon='fact_check',
-                                      value=i == 0 and (pocty['WARN'] or pocty['FAIL'])) \
-                            .classes('w-full'):
-                        for status, popis in kontroly:
-                            ikona, barva = _IKONY[status]
-                            with ui.row().classes('items-center gap-2 no-wrap'):
-                                ui.icon(ikona, color=barva, size='18px')
-                                ui.label(popis).classes('text-sm')
 
     with ui.card().classes('w-full'):
         with ui.row().classes('w-full items-center'):

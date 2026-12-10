@@ -73,7 +73,6 @@ def cfg_dirs(name, default):
 log.info("Konfigurace: %s", CONFIG_FILE if os.path.isfile(CONFIG_FILE) else "nenalezena, výchozí cesty")
 folder = cfg_path("data", SCRIPT_DIR)
 out_path = cfg_path("vystup", os.path.join(folder, "souhrn_python.xlsx"))
-karty_sheet = "Karty k 02.10.2026"   # если такого листа нет, будет взят первый
 
 ENCODING = "cp1250"
 HEADER_ROW = 4
@@ -137,10 +136,6 @@ def add_check(name, value, status):
 
 # --- KPI_SHELL: K Jméno 2 / SHELL ---
 SHELL_KEY = "SHELL"                                   # для какого файла из SPLIT_FILES
-KONTAKTY_MASK = "*Změna OZ*.xlsb"                    # jen Změna OZ (K.jméno 2 ve sl. D) – VO má v D Město; берётся самый свежий
-KONTAKTY_DIRS = cfg_dirs("kontakty", (folder,))
-KONTAKTY_SHEET_START = "Kontaktni udaje"             # лист 'Kontaktní údaje k ...', иначе первый
-KONTAKTY_KEY, KONTAKTY_RET = 0, 3                    # $A:$D, 4-й столбец
 SHELL_LIST_MASK = "SHELL na prota*.xlsx"             # SHELL na protažení výsledovkou.xlsx
 SHELL_LIST_DIRS = cfg_dirs("shell_seznam", (os.path.dirname(folder), folder))  # výchozí: nadřazená složka dat; složka dat
 SHELL_LIST_SHEET = "Sheet1"                          # если такого листа нет, будет взят первый
@@ -151,15 +146,10 @@ SHELL_COL_SHELL = "SHELL"
 SHELL_JMENO_NUMBER_ONLY = True                       # "8167 Pravá", "8144 od 1.4." -> "8167", "8144" (как в ручном файле)
 SHELL_RENAME = {NEW_COL: "Poznámka"}
 
-# --- KPI_BENZINA: ČS из "Kontaktní údaje - Změna OZ" ---
+# --- KPI_BENZINA: ČS = K.jméno 2 z kontaktů Změna OZ (DB) ---
 BENZ_KEY = "BENZINA"
 BENZ_SUBDIR = "KPI_Benzina"                       # подпапка внутри SPLIT_DIR
 BENZ_FILE_PREFIX = "KPI_Benzina"                  # KPI_Benzina_XX_YYYY.xlsx
-BENZ_REF_MASK = "*Změna OZ*.xlsb"                 # надежная маска для файла "Kontaktní údaje - Změna OZ..."
-BENZ_REF_DIRS = cfg_dirs("benzina_kontakty", KONTAKTY_DIRS)  # výchozí: stejně jako kontakty
-BENZ_REF_SHEET_START = "Kontaktni"                # лист 'Kontaktní údaje ...', иначе первый
-BENZ_IČO_COL = 0                                  # A: IČO (0-based)
-BENZ_CS_COL = 3                                   # D: K.jméno 2 ("255 EDI") -> ČS (0-based)
 BENZ_INSERT_BEFORE = "Číslo Obj."                 # столбец вставляется ПЕРЕД ним
 BENZ_NEW_COL = "ČS"
 
@@ -220,6 +210,24 @@ def find_latest(dirs, mask):
     return max(found, key=os.path.getmtime)
 
 
+def db_rows(sql):
+    """Číselník z DB aplikace — stejné proměnné JIPKA_DB_* jako intranet_data.nacti_mysql."""
+    import mysql.connector
+    try:
+        conn = mysql.connector.connect(
+            host=os.environ.get("JIPKA_DB_HOST", "localhost"), port=int(os.environ.get("JIPKA_DB_PORT", "3306")),
+            user=os.environ.get("JIPKA_DB_USER", ""), password=os.environ.get("JIPKA_DB_PASS", ""),
+            database=os.environ.get("JIPKA_DB_NAME", ""), charset="utf8mb4", collation="utf8mb4_unicode_ci")
+        try:
+            cur = conn.cursor()
+            cur.execute(sql)
+            return cur.fetchall()
+        finally:
+            conn.close()
+    except mysql.connector.Error as e:
+        raise fail(f"Čtení z DB aplikace selhalo ({e}) — zkontrolujte proměnné JIPKA_DB_*")
+
+
 def convert(v):
     if v.startswith('"'):
         return v[1:-1].replace('""', '"') if v.endswith('"') and len(v) > 1 else v[1:]
@@ -256,16 +264,26 @@ log.info("--- Krok 1. Čtení SLK souborů ---")
 log.info(f"Složka s daty: {folder}; hlavní soubor: {out_path}; samostatné soubory: {SPLIT_DIR}")
 if not os.path.isdir(folder):
     raise fail(f"Složka s daty neexistuje: {folder} — nastavte 'data' v {CONFIG_FILE}")
-files = sorted(glob.glob(os.path.join(folder, "*.SLK")))
+files = sorted(glob.glob(os.path.join(folder, "*.[sS][lL][kK]")))  # Linux server: glob rozlišuje velikost písmen (.slk i .SLK)
 log.info(f"Nalezeno souborů: {len(files)}")
 if not files:
     raise fail(f"SLK soubory nenalezeny v {folder}")
 
-karty_candidates = glob.glob(os.path.join(folder, "Karty k*.xlsb"))
-if not karty_candidates:
-    raise fail(f"Soubor Karty k*.xlsb nenalezen v {folder}")
-karty_path = max(karty_candidates, key=os.path.getmtime)
-log.info(f"Karty: {karty_path}")
+# Karty (K2, Tabak) a kontakty Změna OZ (K.jméno 2) jsou v DB aplikace místo souborů:
+# karty plní Analytické oddělení → Import, kontakty import ve formuláři ASM.
+karty_db = db_rows("SELECT kod, kod2, skupina FROM lupa_karta")
+lookup = {k: k2 for k, k2, _ in karty_db if k2}
+if not lookup:
+    raise fail("V DB nejsou karty zboží s Kód 2 — nahrajte „Karty k DD.MM.RRRR.xlsb“ "
+               "v Analytickém oddělení → Import")
+lookup_tabak = {k: s for k, _, s in karty_db}   # Skupina2-popis = dřívější sloupec I souboru karet
+log.info(f"Karty z DB: {len(karty_db)} karet, z toho {len(lookup)} s K2")
+
+if SHELL_KEY in SPLIT_FILES or BENZ_KEY in SPLIT_FILES:
+    kontakty_db = [(i, j or None) for i, j in db_rows("SELECT ico, k_jmeno2 FROM asm_kontakty_oz")]
+    if not any(j for _, j in kontakty_db):
+        raise fail("V DB nejsou kontakty Změna OZ s K.jméno 2 — nahrajte je ve formuláři ASM")
+    log.info(f"Kontakty Změna OZ z DB: {len(kontakty_db)} IČO")
 
 nd_candidates = [p for p in glob.glob(os.path.join(folder, ND_FILE_MASK))
                  if not os.path.basename(p).startswith("~$")]
@@ -275,9 +293,7 @@ nd_path = max(nd_candidates, key=os.path.getmtime)
 log.info(f"Nedodávky: {nd_path}")
 
 if SHELL_KEY in SPLIT_FILES:
-    kontakty_path = find_latest(KONTAKTY_DIRS, KONTAKTY_MASK)
     shell_list_path = find_latest(SHELL_LIST_DIRS, SHELL_LIST_MASK)
-    log.info(f"Kontaktní údaje: {kontakty_path}")
     log.info(f"SHELL seznam: {shell_list_path}")
 
 frames = []
@@ -338,20 +354,9 @@ for i, name in enumerate(columns):
         s = pd.to_numeric(s)
         result.isetitem(i, s)
 
-# ---------- 4. подтягиваем K2 из Karty ----------
-log.info("--- Krok 4. Doplnění K2 z Karty ---")
+# ---------- 4. подтягиваем K2 из Karty (DB) ----------
+log.info("--- Krok 4. Doplnění K2 z karet v DB ---")
 t_k = time.perf_counter()
-try:
-    karty = pd.read_excel(karty_path, engine="pyxlsb", sheet_name=karty_sheet, header=None)
-except ValueError:
-    karty = pd.read_excel(karty_path, engine="pyxlsb", sheet_name=0, header=None)
-if karty.shape[1] < 9:
-    raise fail(f"Karty má méně než 9 sloupců ({karty.shape[1]}), pro Tabak je potřeba sloupec I")
-karty = karty.iloc[:, :9].iloc[::-1]
-karty_keys = karty.iloc[:, 0].map(key)
-lookup = dict(zip(karty_keys, karty.iloc[:, 3]))
-lookup_tabak = dict(zip(karty_keys, karty.iloc[:, 8]))
-
 kod_i = col_idx(columns, "Kód")
 k2_i = col_idx(columns, "K2")
 new_k2 = result.iloc[:, kod_i].map(key).map(lookup)
@@ -742,20 +747,14 @@ def write_book(df, path, drop=(), total_label=None, extra_cols=(), extra_before=
 # ---------- 13b. справочники для KPI_SHELL ----------
 def load_shell_refs():
     t0 = time.perf_counter()
-    xk = pd.ExcelFile(kontakty_path, engine="pyxlsb")
-    ks = next((s for s in xk.sheet_names if plain(s).startswith(plain(KONTAKTY_SHEET_START))), xk.sheet_names[0])
-    kont = xk.parse(ks, header=None)
-    if kont.shape[1] <= max(KONTAKTY_KEY, KONTAKTY_RET):
-        raise fail(f"List '{ks}' má jen {kont.shape[1]} sloupců, je potřeba sloupec D")
-    kont = kont.iloc[::-1]
-    kont_map = dict(zip(kont.iloc[:, KONTAKTY_KEY].map(key), kont.iloc[:, KONTAKTY_RET]))
+    kont_map = {key(i): j for i, j in kontakty_db}
     kont_map.pop("", None)
 
     xs = pd.ExcelFile(shell_list_path)
     ss = SHELL_LIST_SHEET if SHELL_LIST_SHEET in xs.sheet_names else xs.sheet_names[0]
     sl = xs.parse(ss, header=None).iloc[::-1, 0]
     shell_map = {key(v).casefold(): v for v in sl if key(v)}
-    log.info(f"Číselníky SHELL: Kontaktní údaje ('{ks}') {len(kont_map)} klíčů, "
+    log.info(f"Číselníky SHELL: kontakty Změna OZ (DB) {len(kont_map)} klíčů, "
           f"SHELL seznam ('{ss}') {len(shell_map)} hodnot, {time.perf_counter() - t0:.2f} s")
     return kont_map, shell_map
 
@@ -818,24 +817,15 @@ def cs_clean(v):
 
 def load_benz_refs():
     t0 = time.perf_counter()
-    path = find_latest(BENZ_REF_DIRS, BENZ_REF_MASK)
-    xb = pd.ExcelFile(path, engine="pyxlsb")
-    sh = next((s for s in xb.sheet_names if plain(s).startswith(plain(BENZ_REF_SHEET_START))),
-              xb.sheet_names[0])
-    ref = xb.parse(sh, header=None)
-    need = max(BENZ_IČO_COL, BENZ_CS_COL)
-    if ref.shape[1] <= need:
-        raise fail(f"List '{sh}' má jen {ref.shape[1]} sloupců, potřeba je alespoň {need + 1}")
-
     exact, loose = {}, {}
-    for i, c in zip(ref.iloc[:, BENZ_IČO_COL], ref.iloc[:, BENZ_CS_COL]):
+    for i, c in kontakty_db:
         k = norm_ico(i)
-        if not k or k == norm_ico("IČO"):
+        if not k:
             continue
         exact.setdefault(k, c)
         loose.setdefault(k.lstrip("0"), c)
 
-    log.info(f"BENZINA: číselník '{os.path.basename(path)}' ('{sh}') – {len(exact)} IČO, "
+    log.info(f"BENZINA: číselník kontakty Změna OZ (DB) – {len(exact)} IČO, "
              f"{time.perf_counter() - t0:.2f} s")
     log.info(f"BENZINA: ukázka klíčů číselníku: {list(exact.items())[:5]}")
     return exact, loose

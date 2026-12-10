@@ -3,7 +3,7 @@
   • KUPI   (Kupi …-vše.xlsm,               list „porovnání")
   • MAKRO  (Makro-…-vše.xlsm,              listy „makro-akce" + „makro-ceny")
   • VO     (Monitor VO letáky …-vše.xlsb,  list „porovnání"; formáty z monitor_vo_sablona.xlsx)
-  • TAMDA  (Porovnání tamda …-vše.xlsb,    list „porovnání")
+  • TAMDA  (Porovnání tamda …-vše.xlsx,    list „porovnání"; jen .xlsx — formáty bere ze sešitu)
 
 Princip je stejný jako u Sankcí → „Nedodávky dod. k vyjádření": nahraje se
 týdenní sestava, nákupčí k řádkům píší vyjádření, kdokoliv s právem čtení
@@ -81,10 +81,15 @@ _NAK_SLOUPEC = re.compile(r'nak(_|$)')
 # `klic`   – sloupce, ze kterých se skládá row_hash (stabilní identita řádku
 #            napříč re-importem téhož období). Berou se jen ty, které v hlavičce
 #            opravdu jsou; když není žádný, hashuje se celý řádek.
+# `pravidla` – plné znění termínů; ukazuje se v detailu monitoru.
 MONITORY = OrderedDict([
     ('kupi', {
         'nazev': 'KUPI', 'emoji': '🛒', 'tabulka': 'monitor_kupi',
         'listy': ('porovnání',), 'klic': ('kod', 'k2', 'id', 'dodavatel'),
+        'pravidla': (
+            'Jednou týdně. Chodí každou středu do půlnoci na nákupní oddělení. '
+            'Termín na odevzdání vyjádření od nákupu je do následujícího týdne '
+            'v pondělí do 9:00 hod.'),
         'border': 'border-indigo-200', 'btn': 'bg-indigo-600 hover:bg-indigo-700',
     }),
     ('makro', {
@@ -95,6 +100,14 @@ MONITORY = OrderedDict([
         'nedostupne': ('XX', '#N/A'),
         # Export dat podle „makro rozdělení.xlsm" — viz _rozdel_dle_makra.
         'export_dat_makrem': True,
+        'pravidla': (
+            'Jednou za 14 dní. Leták v PDF formě je na webu Makra od cca čtvrtku, '
+            'tedy týden před platností letáku. Ceny na e-shopu Makra jsou následně '
+            'změněny následující týden ve středu ráno. Sestava z IT oddělení bude '
+            'dodána do druhého dne po středě, tedy do čtvrtka do 12:00 hodin. '
+            'Nákup obdrží porovnání a monitor v ten stejný den do půlnoci. Termín '
+            'na odevzdání s vyjádřením nákupního oddělení je do následujícího '
+            'týdne v pondělí do 12:00 hod.'),
         'border': 'border-amber-200', 'btn': 'bg-amber-600 hover:bg-amber-700',
     }),
     ('vo', {
@@ -102,16 +115,34 @@ MONITORY = OrderedDict([
         'listy': ('porovnání',), 'klic': ('kod', 'k2', 'id', 'dodavatel'),
         # Sestava chodí jako .xlsb, který styly nenese — formáty bere odsud.
         'sablona_xlsb': 'monitor_vo_sablona.xlsx',
+        'pravidla': (
+            'Jednou za měsíc. Podklady nákupní oddělení obdrží na přelomu měsíce, '
+            'nejdéle do prvního kalendářního dne v měsíci. Termín zpracování '
+            'podkladů nákupního oddělení je do 7. dne v každém měsíci. Tyto '
+            'podklady zašle nákupní oddělení analytickému oddělení, které do '
+            'druhého pracovního dne zpracuje zaslané podklady do xls formátu '
+            'a zašle zpět na nákupní oddělení. Pokud to vyjde na víkend (sobota, '
+            'neděle) nebo na svátek, pak se zaslání posouvá na následující první '
+            'pracovní den po 8. dni v měsíci. Nákupní oddělení má následně '
+            '5 pracovních dní na vyhodnocení.'),
         'border': 'border-emerald-200', 'btn': 'bg-emerald-600 hover:bg-emerald-700',
     }),
     ('tamda', {
         'nazev': 'TAMDA', 'emoji': '🛍️', 'tabulka': 'monitor_tamda',
         'listy': ('porovnání',), 'klic': ('id', 'kod_jip', 'k2'),
-        # #N/A v nák-sort = není k dispozici (viz _NEDOSTUPNE). Sestava je .xlsb
-        # a pyxlsb vrací #N/A jako '0x2a'; '#N/A' pro případ nahrání .xlsx.
-        'nedostupne': ('#N/A', '0X2A'),
-        # Oznámení nese jen datum vkladu (import_at), ne rozsah období.
-        'oznameni_datum_vkladu': True,
+        'pravidla': (
+            'Jednou za měsíc. IT stahuje vždy k pátému v měsíci a dále se jde '
+            'zpracovat. Zasílá se na nákupní oddělení do desátého dne v měsíci. '
+            'Je jedno, jaký den to obdrží. Jako nejpozdější termín pro vyjádření '
+            'ze strany nákupního oddělení se vždy bere pondělí (jako „obdržení“) '
+            '+ 3 pracovní dny. Tedy vždy první pondělí + 3 dny je jejich termín.'),
+        # #N/A v nák-sort = není k dispozici (viz _NEDOSTUPNE).
+        'nedostupne': ('#N/A',),
+        # Jen .xlsx: formáty (netto, % marže…), CF i vzorce pro export nese
+        # sešit sám. .xlsb styly nemá a grid by ukázal holá čísla (0,2448).
+        'pripony': ('xlsx',),
+        # Oznámení bez přílohy odkáže na stažení v exportu.
+        'oznameni_export': True,
         # Hustší grid: písmo, šířky a výšky × 0,8 (jen obrazovka, export ne).
         'meritko': 0.8,
         'border': 'border-sky-200', 'btn': 'bg-sky-600 hover:bg-sky-700',
@@ -712,6 +743,39 @@ def _nacti_meta(tabulka: str) -> dict:
         conn.close()
 
 
+def _posledni_nahrani(typ: str) -> str:
+    """„Naposledy nahráno …" — nejnovější import monitoru i jeho archivu bez OP.
+    Import maže a znovu vkládá, takže nejvyšší id = poslední nahrání."""
+    spec = MONITORY[typ]
+    sady = [s for s, sp in ARCHIVY.items() if sp['monitor'] == typ]
+    dotazy = []
+    if not spec.get('jen_archiv'):
+        dotazy.append((f'SELECT import_at FROM {spec["tabulka"]} '
+                       'ORDER BY id DESC LIMIT 1', ()))
+    if sady:
+        dotazy.append((f'SELECT imported_at FROM {_ARCHIV_TABULKA} WHERE id = '
+                       f'(SELECT MAX(id) FROM {_ARCHIV_TABULKA} WHERE sada IN '
+                       f'({",".join(["%s"] * len(sady))}))', tuple(sady)))
+    conn = intranet_data.get_db_connection()
+    if not conn:
+        return ''
+    try:
+        cur = conn.cursor()
+        radky = []
+        for sql, params in dotazy:
+            cur.execute(sql, params)
+            radky += [r for r in cur.fetchall() if r[0]]
+        cur.close()
+    except Exception as e:
+        print(f'[monitory] Poslední nahrání ({typ}): {e}')
+        return ''
+    finally:
+        conn.close()
+    if not radky:
+        return 'Zatím nic nenahráno.'
+    return f'Naposledy nahráno {max(radky)[0]:%d.%m.%Y %H:%M}'
+
+
 def _nacti(tabulka: str, list_nazev: str = None, obdobi: str = None) -> list:
     """Řádky sestavy: JSON `data` rozbalené do plochého dictu pro grid."""
     conn = intranet_data.get_db_connection()
@@ -796,6 +860,10 @@ def _importuj_sync(raw: bytes, typ: str, obdobi: str, od_iso: str, do_iso: str,
     # u monitorů s přibalenou šablonou (převod originálu do .xlsx) se formáty,
     # barvy i CF vezmou z ní, jinak zůstane export bez formátů.
     pripona = (nazev_souboru.rsplit('.', 1)[-1] or '').lower()
+    if spec.get('pripony') and pripona not in spec['pripony']:
+        return 0, [], (f'Monitor {spec["nazev"]} se nahrává jen jako '
+                       f'{" / ".join("." + p for p in spec["pripony"])} — '
+                       f'otevřete sestavu v Excelu a uložte ji jako sešit .xlsx.')
     styly_listu, sablona_xlsb = {}, None
     if pripona in ('xlsx', 'xlsm'):
         sablona, styly_listu = _sablona_a_styly(raw)
@@ -1801,8 +1869,10 @@ def _fmt_js(fmt: str):
     tis = ',#' in f
     if not proc and not tis and des == 0:
         return None
-    return (f"(p) => {{ const v = Number(p.value); "
-            f"if (p.value === null || p.value === '' || isNaN(v)) return p.value; "
+    # Jako Excel: formát platí jen na čísla. Text ve sloupci s formátem „0.00"
+    # (TAMDA: Dod „100", K2 „234") zůstává, jak je, ne „100,00".
+    return (f"(p) => {{ const v = p.value; "
+            f"if (typeof v !== 'number') return v; "
             f"return (v * {100 if proc else 1}).toLocaleString('cs-CZ', "
             f"{{minimumFractionDigits: {des}, maximumFractionDigits: {des}, "
             f"useGrouping: {'true' if tis else 'false'}}}) + '{'%' if proc else ''}'; }}")
@@ -1958,8 +2028,11 @@ def _volby_rozlozeni(rozlozeni: dict) -> dict:
     return {
         # Nadpisy se lámou jako v sešitu; výška hlavičky ze sešitu je minimum,
         # delší nadpis si ji natáhne.
+        # cellDataType False: AG jinak odhadne typ z 1. řádku a text ve sloupci
+        # s čísly (#N/A) bez vlastního formátu zobrazí jako „Invalid Number".
         'defaultColDef': {'resizable': True, 'sortable': False, 'filter': True,
-                          'wrapHeaderText': True, 'autoHeaderHeight': True},
+                          'wrapHeaderText': True, 'autoHeaderHeight': True,
+                          'cellDataType': False},
         'rowHeight': vyska_radku,
         'headerHeight': vyska_hl,
         # Výška hlavičky se měří jen z vykreslených sloupců — s virtualizací
@@ -2028,6 +2101,8 @@ def _col_defs(sloupce: list, editovatelne: bool, styly: dict = None, k: float = 
             c.update(width=round(150 * k), minWidth=60)
         if s.get('num'):
             c['type'] = 'numericColumn'
+            # Bez odhadu typu (cellDataType False) by filtr spadl na textový.
+            c['filter'] = 'agNumberColumnFilter'
         if fmt.get(pismeno):
             js = _fmt_js(fmt[pismeno])
             if js:
@@ -2130,18 +2205,31 @@ async def _vykresli_typ(typ: str, user_id, user_name: str, vsechna_prava):
         app.storage.user['monitor_typ'] = None
         vykresli_monitor.refresh()
 
-    with ui.row().classes('w-full items-center gap-3 mb-6'):
+    pravidla = spec.get('pravidla')
+    with ui.row().classes('w-full items-center gap-3 mb-1'):
         ui.button(icon='arrow_back', on_click=_zpet).props('flat round color=grey-7') \
             .tooltip('Zpět na přehled monitorů')
         ui.icon('monitor_heart', size='2.2rem').classes('text-sky-600')
         ui.label(f'Monitor {spec["nazev"]}').classes('text-3xl font-extrabold text-gray-800')
+
+    # Termíny monitoringu v plném znění přímo pod nadpisem.
+    if pravidla:
+        ui.label(pravidla).classes('w-full text-sm text-gray-500 leading-relaxed mb-1')
+
+    # Všichni vidí, že data jsou aktuální; vkladatel bez práva čtení, že import prošel.
+    posledni = ui.label().classes('text-sm font-semibold text-emerald-700 mb-6')
+
+    async def _obnov_posledni():
+        posledni.set_text(await asyncio.to_thread(_posledni_nahrani, typ))
+    await _obnov_posledni()
 
     # Sekce „bez OP" (Kupi, Makro): import kdo smí nahrávat; export správce celý,
     # čtenář s právy sortimentů jen svoje řádky ze sad se sloupcem sortimentu.
     sady = [s for s, sp in ARCHIVY.items() if sp['monitor'] == typ]
     if spec.get('jen_archiv'):
         # Sestava ani sloupec sortimentu tu nejsou — čtenář exportuje celý archiv.
-        _vykresli_bez_op(sady if smi_vkladat else [], sady if vidi else [], user_name, None)
+        _vykresli_bez_op(sady if smi_vkladat else [], sady if vidi else [], user_name, None,
+                         _obnov_posledni)
         return
     povolene = None if je_admin else povolene_sorty(vsechna_prava)
     sady_imp = sady if smi_vkladat else []
@@ -2158,7 +2246,7 @@ async def _vykresli_typ(typ: str, user_id, user_name: str, vsechna_prava):
         with ui.tab_panel('monitor'):
             await _vykresli_obsah_typu(typ, user_id, user_name, vsechna_prava)
         with ui.tab_panel('bez_op'):
-            _vykresli_bez_op(sady_imp, sady_exp, user_name, povolene)
+            _vykresli_bez_op(sady_imp, sady_exp, user_name, povolene, _obnov_posledni)
 
 
 async def _vykresli_obsah_typu(typ: str, user_id, user_name: str, vsechna_prava):
@@ -2638,9 +2726,10 @@ def _otevri_import_dialog(typ: str, user_name: str, refresh_fn):
             jmeno = getattr(e, 'name', '') or getattr(zdroj, 'name', '') or drzeny['name']
             await _zprac(raw, jmeno)
 
+        pripony = spec.get('pripony') or ('xlsx', 'xlsm', 'xlsb')
         up = ui.upload(on_upload=_on_upload, auto_upload=True, max_file_size=50_000_000,
-                       label='Vybrat soubor .xlsx / .xlsm / .xlsb') \
-            .props('accept=.xlsx,.xlsm,.xlsb').classes('w-full')
+                       label='Vybrat soubor ' + ' / '.join('.' + p for p in pripony)) \
+            .props('accept=' + ','.join('.' + p for p in pripony)).classes('w-full')
 
         btn_import = ui.button('Importovat', icon='play_arrow', on_click=lambda: _spust(
             drzeny['raw'], drzeny['name'],
@@ -2783,41 +2872,21 @@ def _zapis_rozeslani(typ: str, druh: str, obdobi: str, prijemcu: int, kdo: str):
         conn.close()
 
 
-def _datum_vkladu(tabulka: str, obdobi: str) -> str:
-    """Datum posledního nahrání období (dd.mm.rrrr); bez záznamu dnešek."""
-    kdy = None
-    conn = intranet_data.get_db_connection()
-    if conn:
-        try:
-            cur = conn.cursor()
-            cur.execute(f'SELECT MAX(import_at) FROM {tabulka} WHERE obdobi=%s', (obdobi,))
-            kdy = (cur.fetchone() or (None,))[0]
-            cur.close()
-        except Exception as e:
-            print(f'[monitory] Datum vkladu nejde načíst: {e}')
-        finally:
-            conn.close()
-    return (kdy or datetime.datetime.now()).strftime('%d.%m.%Y')
-
-
-def _rozesli(typ: str, obdobi: str, prijemci: list, navic: str = '', priloha=None) -> int:
-    """Notifikace do zvonečku + e-mail každému z `prijemci`.
-    Vrací počet e-mailů, které se NEpodařilo odeslat."""
+def _rozesli(typ: str, prijemci: list, navic: str = '', priloha=None) -> int:
+    """Notifikace do zvonečku + e-mail každému z `prijemci`. Bez data/období —
+    to chybovalo. Vrací počet e-mailů, které se NEpodařilo odeslat."""
     spec = MONITORY[typ]
     mon = spec['nazev']
-    if spec.get('oznameni_datum_vkladu'):
-        co = f'data {_datum_vkladu(spec["tabulka"], obdobi)}'
+    if spec.get('oznameni_export'):
         navic = navic or ' Stáhněte si soubor v exportu.'
-    else:
-        co = f'data za období {obdobi}'
-    text = (f'Dobrý den,\n\ndo Monitoru {mon} byla nahrána {co}.{navic}\n\n'
+    text = (f'Dobrý den,\n\ndo Monitoru {mon} byla nahrána data.{navic}\n\n'
             f'Otevřít portál: {intranet_data.APP_URL}\n\n'
             'Tato zpráva byla odeslána automaticky systémem MojeJIPka.')
     chyb = 0
     for uid, _, email, _ in prijemci:
-        intranet_notifikace.pridej(uid, f'Monitor {mon}: nahrána {co}.')
+        intranet_notifikace.pridej(uid, f'Monitor {mon}: nahrána data.')
         if not intranet_emaily.odesli_upozorneni_email(
-                email, f'Monitor {mon} – nahrána {co}', text,
+                email, f'Monitor {mon} – nahrána data', text,
                 prilohy=[priloha] if priloha else None):
             chyb += 1
     return chyb
@@ -2868,9 +2937,9 @@ def _rozesli_vse(typ: str, obdobi: str, prijemci: list):
         mb = f'{len(bajty) / 1024 / 1024:.1f}'.replace('.', ',')
         navic = (f' Data mají {mb} MB, což je víc, než pošta pustí, proto je neposíláme '
                  'v příloze — stáhněte si je v portálu tlačítkem Export.')
-        return (_rozesli(typ, obdobi, prijemci, navic),
+        return (_rozesli(typ, prijemci, navic),
                 f'Soubor má {mb} MB, přes limit pošty — e-maily odešly bez přílohy.')
-    return (_rozesli(typ, obdobi, prijemci,
+    return (_rozesli(typ, prijemci,
                      ' V příloze je posíláme kompletní, za všechny nákupčí.', (nazev, bajty)), '')
 
 
@@ -2994,7 +3063,7 @@ def _zvonek_button(typ: str, user_id, user_name: str, obdobi_list: list, vychozi
         'Nákupčí, kteří mají v období vlastní řádky a přístup k monitoru, dostanou '
         'notifikaci a e-mail, že byla nahrána data za období:',
         'Žádný nákupčí kromě vás nemá přístup k monitoru.',
-        _nakupci_monitoru, lambda t, o, p: (_rozesli(t, o, p), ''), 'notifications')) \
+        _nakupci_monitoru, lambda t, o, p: (_rozesli(t, p), ''), 'notifications')) \
         .props('flat round dense color=grey-7') \
         .tooltip('Rozeslat nákupčím oznámení (notifikace + e-mail), že byla nahrána data.')
 
@@ -3012,7 +3081,8 @@ def _zvonek_button(typ: str, user_id, user_name: str, obdobi_list: list, vychozi
 # ==                ARCHIV BEZ OP — ZÁLOŽKA                 ==
 # ============================================================
 
-def _vykresli_bez_op(sady_imp: list, sady_exp: list, user_name: str, povolene):
+def _vykresli_bez_op(sady_imp: list, sady_exp: list, user_name: str, povolene,
+                     po_nahrani=None):
     """Záložka „bez OP" u Kupi a Makra (u iTesco celá stránka): náhled uložených dat
     po sadách (víc sad → podzáložky), v jeho liště Export / Export dat / Nahrát data
     jako u monitoru. Import je společný (Makro × Promo pozná sám podle souboru).
@@ -3023,6 +3093,8 @@ def _vykresli_bez_op(sady_imp: list, sady_exp: list, user_name: str, povolene):
         for s in sady_s_daty:
             if s in obnov:
                 await obnov[s]()
+        if po_nahrani:
+            await po_nahrani()
 
     nahrat = (lambda: _otevri_archiv_import(sady_imp, user_name, _po_importu)) \
         if sady_imp else None

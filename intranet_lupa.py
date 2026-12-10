@@ -83,7 +83,7 @@ _SLOUPCE = {
 _POVINNE = ('asm', 'mesic', 'ico', 'kod', 'obrat_mj', 'obrat_kc')
 
 # Karty zboží (.xlsb) — hlavička na 5. řádku, data od 6.
-_KARTY_SLOUPCE = {'kod9': 'kod', 'skupina2 popis': 'skupina'}
+_KARTY_SLOUPCE = {'kod9': 'kod', 'skupina2 popis': 'skupina', 'kod 2': 'kod2'}
 
 _KARTY_KLIC = '#KARTY'   # pseudo-ASM pro zámek a protokol; slug() ho nevyrobí
 
@@ -228,26 +228,29 @@ def inicializace_db():
                 INDEX idx_dod (dodavatel)
             ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci ENGINE=InnoDB
         """)
+        # Katalog karet zboží (samostatný import .xlsb). Vlastní tabulka, ne
+        # sloupec v lupa_produkt: katalog má ~123 tis. karet proti ~18 tis.
+        # prodaných produktů a plnit jím dimenzi by rozbilo volby dodavatelů.
+        # kod2 (Kód 2 = K2) čte KPI výpočet (kpi_final.py) místo souboru karet.
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS lupa_karta (
+                kod     VARCHAR(40) PRIMARY KEY,
+                skupina VARCHAR(255),
+                kod2    VARCHAR(40) DEFAULT NULL
+            ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci ENGINE=InnoDB
+        """)
         # Migrace: sloupce z exportu od 2026M10. NULL = řádek/produkt přišel
         # ze staršího exportu a hodnotu neznáme (ne „Ne“). Přidání na konec
         # tabulky zvládne MySQL 8 / MariaDB 10.3+ okamžitě i nad miliony řádků.
         for tabulka, sloupec, definice in (
                 ('lupa_obrat', 'drobny', 'TINYINT DEFAULT NULL'),
-                ('lupa_produkt', 'skupina_a', 'VARCHAR(255) DEFAULT NULL')):
+                ('lupa_produkt', 'skupina_a', 'VARCHAR(255) DEFAULT NULL'),
+                ('lupa_karta', 'kod2', 'VARCHAR(40) DEFAULT NULL')):
             cur.execute("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE "
                         "TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND COLUMN_NAME=%s",
                         (tabulka, sloupec))
             if not cur.fetchone()[0]:
                 cur.execute(f'ALTER TABLE {tabulka} ADD COLUMN {sloupec} {definice}')
-        # Katalog karet zboží (samostatný import .xlsb). Vlastní tabulka, ne
-        # sloupec v lupa_produkt: katalog má ~123 tis. karet proti ~18 tis.
-        # prodaných produktů a plnit jím dimenzi by rozbilo volby dodavatelů.
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS lupa_karta (
-                kod     VARCHAR(40) PRIMARY KEY,
-                skupina VARCHAR(255)
-            ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci ENGINE=InnoDB
-        """)
         cur.execute("""
             CREATE TABLE IF NOT EXISTS lupa_dealer (
                 dealer VARCHAR(40) PRIMARY KEY,
@@ -361,6 +364,32 @@ def inicializace_db():
                 PRIMARY KEY (obdobi, kod)
             ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci ENGINE=InnoDB
         """)
+        # Prodej dodavatelů — GIST prodejů v NC (měsíc × divize × produkt). Dodavatel
+        # a nákupčí se berou z lupa_nakup_produkt jako u odběrů.
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS lupa_prodej_obrat (
+                id       BIGINT AUTO_INCREMENT PRIMARY KEY,
+                rok      SMALLINT NOT NULL,
+                mesic    TINYINT  NOT NULL,
+                divize   VARCHAR(60)  NOT NULL DEFAULT '',
+                kod      VARCHAR(40)  NOT NULL,
+                nazev    VARCHAR(255) NOT NULL DEFAULT '',
+                obrat_mj DOUBLE NOT NULL DEFAULT 0,
+                obrat_nc DOUBLE NOT NULL DEFAULT 0,
+                INDEX idx_obd (rok, mesic),
+                INDEX idx_kod (kod)
+            ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci ENGINE=InnoDB
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS lupa_prodej_import (
+                id       INT AUTO_INCREMENT PRIMARY KEY,
+                kdy      DATETIME DEFAULT CURRENT_TIMESTAMP,
+                uzivatel VARCHAR(200),
+                soubor   VARCHAR(255),
+                radku    INT DEFAULT 0,
+                obdobi   VARCHAR(1000)
+            ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci ENGINE=InnoDB
+        """)
         conn.commit()
         cur.close()
         _DB_INIT_HOTOVO = True
@@ -400,6 +429,11 @@ _AKCE_NAZVY = {
     'nakup_srovnani_tisk': 'Lupou na nákup — tisk srovnání',
     'nakup_srovnani_pdf': 'Lupou na nákup — export PDF srovnání',
     'nakup_srovnani_xlsx': 'Lupou na nákup — export Excel srovnání',
+    'prodej_import': 'Lupou na nákup — import GIST prodejů',
+    'prodej_nahled': 'Lupou na nákup — prodej dodavatelů',
+    'prodej_tisk': 'Lupou na nákup — tisk prodeje dodavatelů',
+    'prodej_export_pdf': 'Lupou na nákup — export PDF prodeje dodavatelů',
+    'prodej_export_xlsx': 'Lupou na nákup — export Excel prodeje dodavatelů',
 }
 
 
@@ -542,8 +576,8 @@ def _kod_karty(hodnota):
 
 def _uloz_karty(cur, davka):
     cur.executemany(
-        'INSERT INTO lupa_karta (kod, skupina) VALUES (%s,%s) '
-        'ON DUPLICATE KEY UPDATE skupina=VALUES(skupina)', davka)
+        'INSERT INTO lupa_karta (kod, skupina, kod2) VALUES (%s,%s,%s) '
+        'ON DUPLICATE KEY UPDATE skupina=VALUES(skupina), kod2=VALUES(kod2)', davka)
 
 
 def importuj_karty(raw_bytes, nazev_souboru, stav=None):
@@ -563,6 +597,7 @@ def importuj_karty(raw_bytes, nazev_souboru, stav=None):
         return vysledek
 
     davka = []
+    k2 = {}
     od_commitu = 0
     cur = None
     try:
@@ -584,11 +619,17 @@ def importuj_karty(raw_bytes, nazev_souboru, stav=None):
                 j = mapa[klic]
                 return radek[j] if j < len(radek) else None
 
-            kod = _kod_karty(bunka('kod'))
+            surovy = bunka('kod')
+            kod = _kod_karty(surovy)
             if not kod:
                 vysledek['preskoceno'] += 1   # součtové řádky, prázdné patičky
                 continue
-            davka.append((kod[:40], str(bunka('skupina') or '').strip()[:255]))
+            # K2 jako kpi_final.py: první řádek kódu bez '!' (výprodejní 'X!' má K2 '0').
+            # Soubor je pravda: karta jen s 'X!' řádky dostane NULL, starý K2 nezůstane.
+            # Upsert jde v pořadí řádků, takže 'X!' před čistým řádkem přepíše čistý.
+            if kod not in k2 and not str(surovy).strip().endswith('!'):
+                k2[kod] = _kod_karty(bunka('kod2'))[:40] or None
+            davka.append((kod[:40], str(bunka('skupina') or '').strip()[:255], k2.get(kod)))
             if len(davka) >= _DAVKA:
                 _uloz_karty(cur, davka)
                 vysledek['radku'] += len(davka)
@@ -599,8 +640,8 @@ def importuj_karty(raw_bytes, nazev_souboru, stav=None):
                     od_commitu = 0
 
         if mapa is None:
-            vysledek['chyba'] = ('Nenalezena hlavička. Očekávám sloupce Kód9 '
-                                 'a Skupina2-popis (5. řádek souboru).')
+            vysledek['chyba'] = ('Nenalezena hlavička. Očekávám sloupce Kód9, '
+                                 'Kód 2 a Skupina2-popis (5. řádek souboru).')
             return vysledek
         if davka:
             _uloz_karty(cur, davka)
@@ -3822,7 +3863,7 @@ def vykresli_import_karet(user_id, user_name):
 
     ui.label('Karty zboží (číselník skupin)').classes('font-bold text-gray-700')
     ui.label('Soubor „Karty k DD.MM.RRRR.xlsb" — hlavička na 5. řádku, data od 6. '
-             'Naplní skupiny zboží pro rozpad v Lupni obraty. '
+             'Naplní skupiny zboží pro rozpad v Lupni obraty a K2 pro výpočet KPI. '
              'Nový soubor karty přepíše, nic nemaže.') \
         .classes('text-xs text-gray-400 mb-2')
 
@@ -3999,6 +4040,82 @@ def _vykresli_import(user_id, user_name, vsechna_prava):
         await _karta_nakup_stav(user_id, user_name, vsechna_prava, karta_nakup)
 
     background_tasks.create(karta_nakup())
+
+    # ── Lupou na nákup: GIST prodejů v NC — kvůli velikosti po letech, lze více souborů
+    ui.separator().classes('my-6 max-w-2xl')
+    ui.label('🏷️ Lupou na nákup — prodej v NC (GIST)').classes('font-bold text-gray-700')
+    ui.label('Soubory „GIST_Lupou na nákup 2025.xlsx“, „… 2026.xlsx“ (Divize, Rok, '
+             'Měsíc - číslo, Produkt - Kód, Produkt - název, Obrat v MJ, Obrat v NC bez DPH). '
+             'Lze vybrat oba najednou. Měsíce obsažené v souboru se přepíšou, ostatní '
+             'zůstanou. Dodavatel a nákupčí se berou podle kódu produktu stejně jako u odběrů.') \
+        .classes('text-xs text-gray-400 mb-2')
+
+    async def zpracuj_prodej(e):
+        raw, nazev = await intranet_asm._precti_upload(e, up_prodej, reset=False)
+        if raw is None:
+            return
+        stav = {'faze': 've frontě', 'hotovo': 0, 'celkem': None,
+                'nazev': nazev, 'asm': PRODEJ_KLIC}
+        _BEZICI_IMPORTY[id(stav)] = stav
+        radek_ui, timer = _slot_prubehu(protokol_prodej, stav)
+        try:
+            async with _IMPORT_SEM, _zamek_asm(PRODEJ_KLIC):
+                vysledek = await asyncio.to_thread(importuj_prodej, raw, nazev, stav, user_name)
+        finally:
+            _BEZICI_IMPORTY.pop(id(stav), None)
+            _tise(timer.cancel)
+            _tise(radek_ui.clear)
+
+        if vysledek['chyba']:
+            def selhalo():
+                with radek_ui:
+                    ui.label(f"❌ {nazev}: {vysledek['chyba']}") \
+                        .classes('text-sm text-red-600')
+                ui.notify(f"{nazev}: {vysledek['chyba']}", type='negative', multi_line=True)
+            _tise(selhalo)
+            return
+        zapis_log(user_id, user_name, 'prodej_import', '',
+                  f"{nazev} · {', '.join(vysledek['obdobi'])}", vysledek['radku'])
+
+        def hotovo():
+            with radek_ui:
+                ui.label(f"✅ {nazev} → {_nakup_cele_txt(vysledek['radku'])} řádků · "
+                         f"{_nakup_obdobi_souhrn(vysledek['obdobi'])}") \
+                    .classes('text-sm text-green-700')
+                if vysledek['varovani']:
+                    ui.label(f"⚠️ {vysledek['varovani']}").classes('text-xs text-amber-700')
+            karta_prodej.refresh()
+        _tise(hotovo)
+
+    protokol_prodej = ui.column().classes('w-full max-w-2xl gap-2 mb-2')
+    for bezici in list(_BEZICI_IMPORTY.values()):
+        if bezici.get('asm') == PRODEJ_KLIC:
+            _slot_prubehu(protokol_prodej, bezici, cizi=True)
+
+    up_prodej = ui.upload(on_upload=zpracuj_prodej, on_rejected=_odmitnuto, auto_upload=True,
+                          multiple=True, max_file_size=120_000_000,
+                          label='Vybrat GIST prodejů .xlsx (lze více najednou)') \
+        .props('accept=.xlsx multiple').classes('w-full max-w-2xl')
+
+    @ui.refreshable
+    async def karta_prodej():
+        s = await asyncio.to_thread(_prodej_stav)
+        with ui.card().classes('w-full max-w-2xl mt-2 p-4 bg-emerald-50 border '
+                               'border-emerald-200 rounded-xl'):
+            if not s['radku']:
+                ui.label('Prodeje v NC zatím nejsou nahrané.').classes('text-sm text-gray-600')
+                return
+            ui.label(f"Data {_nakup_obd_txt(s['od'])} – {_nakup_obd_txt(s['do_'])} · "
+                     f"{_nakup_cele_txt(s['radku'])} řádků · "
+                     f"{_kc(s['nc'])} prodej v NC") \
+                .classes('text-sm font-semibold text-emerald-900')
+            imp = s['import']
+            if imp:
+                kdy = imp['kdy'].strftime('%d.%m.%Y %H:%M') if imp.get('kdy') else '?'
+                ui.label(f"Poslední import: {kdy} · {imp.get('uzivatel') or '?'} · "
+                         f"{imp.get('soubor') or ''}").classes('text-xs text-emerald-800')
+
+    background_tasks.create(karta_prodej())
 
     @ui.refreshable
     def karta_nesparovane():
@@ -4276,6 +4393,158 @@ def importuj_nakup(raw_bytes, nazev_souboru, stav=None, uzivatel=''):
                 pass
         conn.close()
     return vysledek
+
+
+# ── Import GIST prodejů v NC (záložka Prodej dodavatelů) ────────────────────
+PRODEJ_KLIC = '#PRODEJ'              # pseudo-ASM pro zámek a protokol importu
+_PRODEJ_SLOUPCE = {
+    'divize':             'divize',
+    'rok':                'rok',
+    'mesic cislo':        'mesic',
+    'mesic':              'mesic',
+    'produkt kod':        'kod',
+    'produkt nazev':      'nazev',
+    'obrat v mj':         'obrat_mj',
+    'obrat v nc bez dph': 'obrat_nc',
+}
+# Obrat v NC odliší prodeje od GIST odběrů (ty mají Obrat v Kč a Pobočku).
+_PRODEJ_POVINNE = ('rok', 'mesic', 'kod', 'obrat_nc')
+
+
+def _prodej_hlavicka(radek):
+    mapa = {}
+    for i, bunka in enumerate(radek):
+        klic = _PRODEJ_SLOUPCE.get(_norm_hlavicka(bunka))
+        if klic and klic not in mapa:
+            mapa[klic] = i
+    return mapa if all(k in mapa for k in _PRODEJ_POVINNE) else None
+
+
+def importuj_prodej(raw_bytes, nazev_souboru, stav=None, uzivatel=''):
+    """GIST prodejů v NC → lupa_prodej_obrat. Stejně jako importuj_nakup: měsíce
+    obsažené v souboru se nahradí celé, ostatní zůstanou; jedna transakce. Nové
+    kódy přibudou do lupa_nakup_produkt a dopárují se z DATA_POROVNANI."""
+    vysledek = {'soubor': nazev_souboru, 'radku': 0, 'preskoceno': 0, 'obdobi': [],
+                'chyba': None, 'varovani': None}
+    stav = stav if stav is not None else {}
+    inicializace_db()
+    conn = intranet_data.get_db_connection()
+    if not conn:
+        vysledek['chyba'] = 'Není spojení s databází.'
+        return vysledek
+    cur = None
+    try:
+        with _NAKUP_ZAMEK:            # sdílí číselník produktů s importem odběrů
+            cur = conn.cursor()
+            stav['faze'] = 'načítám řádky'
+            mapa, ix, smazane, nove, kody, davka = None, None, {}, {}, set(), []
+            for i, radek in enumerate(_radky_xlsx(raw_bytes, stav), 1):
+                stav['hotovo'] = i
+                if mapa is None:
+                    mapa = _prodej_hlavicka(radek)
+                    if mapa is not None:
+                        ix = {k: mapa.get(k) for k in set(_PRODEJ_SLOUPCE.values())}
+                    elif i >= 50:
+                        break
+                    continue
+                rok = _nakup_cele(_nakup_bunka(radek, ix['rok']))
+                mes = _nakup_cele(_nakup_bunka(radek, ix['mesic']))
+                kod = _nakup_text(_nakup_bunka(radek, ix['kod']), 40)
+                if not kod or not rok or not mes or not (2000 <= rok <= 2100 and 1 <= mes <= 12):
+                    if any(v not in (None, '') for v in radek):
+                        vysledek['preskoceno'] += 1      # „Celkový součet“, patičky
+                    continue
+                if (rok, mes) not in smazane:
+                    cur.execute('DELETE FROM lupa_prodej_obrat WHERE rok=%s AND mesic=%s',
+                                (rok, mes))
+                    smazane[(rok, mes)] = max(cur.rowcount or 0, 0)
+                nove[(rok, mes)] = nove.get((rok, mes), 0) + 1
+                davka.append((rok, mes,
+                              _nakup_text(_nakup_bunka(radek, ix['divize']), 60),
+                              kod,
+                              _nakup_text(_nakup_bunka(radek, ix['nazev']), 255),
+                              _cislo(_nakup_bunka(radek, ix['obrat_mj'])),
+                              _cislo(_nakup_bunka(radek, ix['obrat_nc']))))
+                kody.add(kod)
+                if len(davka) >= _DAVKA:
+                    _prodej_uloz(cur, davka)
+                    vysledek['radku'] += len(davka)
+                    davka = []
+
+            if mapa is None:
+                conn.rollback()
+                vysledek['chyba'] = ('Nenalezena hlavička. Očekávám sloupce Divize, Rok, '
+                                     'Měsíc - číslo, Produkt - Kód, Produkt - název, '
+                                     'Obrat v MJ, Obrat v NC bez DPH.')
+                return vysledek
+            if davka:
+                _prodej_uloz(cur, davka)
+                vysledek['radku'] += len(davka)
+            if not vysledek['radku']:
+                conn.rollback()
+                vysledek['chyba'] = 'Soubor neobsahuje žádné řádky s daty.'
+                return vysledek
+
+            stav['faze'] = 'ukládám číselník produktů'
+            serazene = sorted(kody)
+            for j in range(0, len(serazene), _DAVKA):
+                cur.executemany('INSERT IGNORE INTO lupa_nakup_produkt (kod) VALUES (%s)',
+                                [(k,) for k in serazene[j:j + _DAVKA]])
+            vysledek['obdobi'] = [f'{r}M{m:02d}' for r, m in sorted(smazane)]
+            cur.execute('INSERT INTO lupa_prodej_import (uzivatel, soubor, radku, obdobi) '
+                        'VALUES (%s,%s,%s,%s)',
+                        (str(uzivatel or '')[:200], str(nazev_souboru or '')[:255],
+                         vysledek['radku'], ', '.join(vysledek['obdobi'])[:1000]))
+            conn.commit()
+            _NAKUP_VOLBY_CACHE.clear()
+
+            stav['faze'] = 'páruji s DATA_POROVNANI'
+            par = _nakup_doparuj(conn)
+            ubyle = [f'{r}M{m:02d} ({_nakup_cele_txt(smazane[(r, m)])} → '
+                     f'{_nakup_cele_txt(n)})'
+                     for (r, m), n in sorted(nove.items())
+                     if smazane[(r, m)] >= 1000 and n < smazane[(r, m)] / 2]
+            vysledek['varovani'] = ' '.join(filter(None, [
+                par.get('chyba') or par.get('varovani'),
+                ('Pozor, tyto měsíce teď mají výrazně méně řádků než předtím: '
+                 + ', '.join(ubyle) + '. Export z GISTu nejspíš není za celé měsíce '
+                 '— nahrajte je znovu kompletní.')
+                if ubyle else None]))
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        vysledek['chyba'] = str(e)
+        print(f'[lupa] import prodejů {nazev_souboru}: {e}')
+    finally:
+        if cur:
+            try:
+                cur.close()
+            except Exception:
+                pass
+        conn.close()
+    return vysledek
+
+
+def _prodej_uloz(cur, davka):
+    cur.executemany(
+        'INSERT INTO lupa_prodej_obrat (rok, mesic, divize, kod, nazev, obrat_mj, obrat_nc) '
+        'VALUES (%s,%s,%s,%s,%s,%s,%s)', davka)
+
+
+def _prodej_stav():
+    """Souhrn pro kartu v Importu dat: rozsah, řádky, NC, poslední import."""
+    s = {'radku': 0, 'od': 0, 'do_': 0, 'nc': 0.0, 'import': None}
+    r = _dotaz('SELECT COUNT(*), MIN(rok*100+mesic), MAX(rok*100+mesic), SUM(obrat_nc) '
+               'FROM lupa_prodej_obrat')
+    if r and r[0][0]:
+        s.update(radku=int(r[0][0]), od=int(r[0][1]), do_=int(r[0][2]),
+                 nc=float(r[0][3] or 0))
+    imp = _dotaz('SELECT kdy, uzivatel, soubor FROM lupa_prodej_import '
+                 'ORDER BY id DESC LIMIT 1', slovnik=True)
+    s['import'] = imp[0] if imp else None
+    return s
 
 
 # ── Dopárování z DATA_POROVNANI ─────────────────────────────────────────────
@@ -4656,7 +4925,7 @@ def _nakup_volby(kody):
     return v
 
 
-def _nakup_popis(f, volby, kody, s_dims=True):
+def _nakup_popis(f, volby, kody, s_dims=True, dimenze=_NAKUP_DIMENZE):
     """Lidský popis filtru do PDF, tisku a auditu."""
     od, do = f.get('od') or '', f.get('do') or ''
     casti = [f'Období: {od}' if od == do else f'Období: {od} – {do}']
@@ -4672,7 +4941,7 @@ def _nakup_popis(f, volby, kody, s_dims=True):
         casti.append(f"Produkt: {f['produkt']}")
     if s_dims and f.get('dims'):
         casti.append('Seskupeno: ' + ', '.join(n.split(' (')[0].lower()
-                                               for d, n in _NAKUP_DIMENZE if d in f['dims']))
+                                               for d, n in dimenze if d in f['dims']))
     if kody is not None:
         casti.append(f"Oprávnění: nákupčí {', '.join(sorted(kody))}")
     return ' · '.join(casti)
@@ -4885,6 +5154,230 @@ def _nakup_vyjezd_xlsx(f, kody, cesta, total):
     try:
         radky = (_nakup_dopocti(r, tot_a, od_srov) for r in _nakup_iter(conn, sql, par))
         return _xlsx_na_disk(cesta, cols, radky, total, sheet='Výjezd')
+    finally:
+        conn.close()
+
+
+# ── Prodej dodavatelů: prodej v NC vedle nákupu ─────────────────────────────
+# GIST prodejů nemá pobočku ani odběratele — seskupuje se jen po tom, co mají
+# obě strany: měsíc, divize, produkt a jeho vlastnosti z lupa_nakup_produkt.
+_PRODEJ_DIMENZE = (
+    ('mesic', 'Měsíc'),
+    ('divize', 'Divize'),
+    ('produkt', 'Produkt (kód, název)'),
+    ('dodavatel', 'Dodavatel'),
+    ('sortiment', 'Popis sortimentu'),
+    ('nak', 'Nákupčí'),
+)
+_PRODEJ_DIMENZE_VYCHOZI = ['dodavatel']
+# Sloupce s čísly v pořadí ze zadání (B = předešlé období podle přepínače Srovnat).
+_PRODEJ_SROVNANI = (
+    ('nc_b', 'Prodej v NC předešlý (Kč)'), ('nc', 'Prodej v NC aktuální (Kč)'),
+    ('nc_rozdil', 'Rozdíl prodeje Kč'), ('nc_zmena', 'Rozdíl prodeje %'),
+    ('kc_b', 'Nákup předešlý (Kč)'), ('kc', 'Nákup aktuální (Kč)'),
+    ('rozdil', 'Rozdíl nákupu Kč'), ('zmena', 'Rozdíl nákupu %'),
+)
+_PRODEJ_B = ('nc_b', 'nc_rozdil', 'nc_zmena', 'kc_b', 'rozdil', 'zmena')
+_PRODEJ_FILTRY = ('divize', 'dodavatel', 'nak')     # co z filtru nákupu dává smysl
+
+
+def _prodej_mesice():
+    """Měsíce prodeje i nákupu — záložka ukazuje obojí vedle sebe.
+    DISTINCT rok, mesic jde po idx_obd (loose index scan), výraz by četl vše."""
+    obd = {int(r) * 100 + int(m) for t in ('lupa_prodej_obrat', 'lupa_nakup_obrat')
+           for r, m in _dotaz(f'SELECT DISTINCT rok, mesic FROM {t}')}
+    return [_nakup_obd_txt(k) for k in sorted(obd)]
+
+
+def _prodej_prvni():
+    """Srovnávat jde až od měsíce, odkud jsou data prodeje i nákupu."""
+    r = _dotaz('SELECT rok*100+mesic FROM lupa_prodej_obrat ORDER BY rok, mesic LIMIT 1')
+    return max(_nakup_prvni(), int(r[0][0]) if r else 0)
+
+
+def _prodej_volby(volby):
+    """Volby nákupu + divize z GIST prodejů (ty nákup mít nemusí)."""
+    div = _NAKUP_VOLBY_CACHE.get('divize_prodej')
+    if not div:                            # prázdno se necachuje (viz _nakup_volby)
+        div = {d: d for (d,) in _dotaz(
+            "SELECT DISTINCT divize FROM lupa_prodej_obrat WHERE divize <> ''")}
+        if div:
+            _NAKUP_VOLBY_CACHE['divize_prodej'] = div
+    return {**volby, 'divize': {d: d for d in sorted({*volby['divize'], *div})}}
+
+
+def _prodej_vyjezd_sql(f, kody, prvni=None):
+    """SELECT prodeje dodavatelů → (sql, souhrn_sql, par, cols, od_srov).
+    Prodej (lupa_prodej_obrat) i nákup (lupa_nakup_obrat) se nejdřív sečtou každý
+    zvlášť po zvolených údajích a pak spojí UNION ALL — JOIN dvou faktových tabulek
+    by násobil řádky. Období A/B a srovnatelná část jako v _nakup_vyjezd_sql."""
+    if prvni is None:
+        prvni = _prodej_prvni()
+    a_od, a_do, s_od, b_od, b_do = _nakup_srovnatelne(f, 0, prvni)
+    srovnat = s_od is not None
+    castecne = srovnat and s_od > a_od
+    v_a = f'(o.rok*100+o.mesic) BETWEEN {a_od} AND {a_do}'
+    v_b = f'(o.rok*100+o.mesic) BETWEEN {b_od} AND {b_do}' if srovnat else '0=1'
+    v_s = f'(o.rok*100+o.mesic) BETWEEN {s_od} AND {a_do}' if srovnat else '0=1'
+    a_txt = _nakup_rozsah_txt(a_od, a_do)
+    b_txt = _nakup_rozsah_txt(b_od, b_do) if srovnat else ''
+    s_txt = _nakup_rozsah_txt(s_od, a_do) if castecne else ''
+    vybrane = f.get('dims') or _PRODEJ_DIMENZE_VYCHOZI
+    dims = [d for d, _n in _PRODEJ_DIMENZE if d in vybrane] or list(_PRODEJ_DIMENZE_VYCHOZI)
+    sloupce = f.get('sloupce')
+
+    def ukazat(k):
+        if k in ('nc_s', 'kc_s'):          # srovnatelná část A — jen když není celé A
+            return castecne and ukazat(k[:2])
+        if k in _PRODEJ_B and not srovnat:
+            return False
+        return sloupce is None or k in sloupce
+
+    s_b = any(ukazat(k) for k in _PRODEJ_B)
+    join, c_a, c_b, c_s = '', v_a, v_b, v_s
+    # sel/grp = uvnitř větve (o, p); ven/ven_grp = nad spojenými větvemi (u)
+    sel, grp, ven, ven_grp, poradi, cols = [], [], [], [], [], []
+
+    def udaj(vnitrni, alias, vnejsi=None, skupina=True):
+        sel.append(f'{vnitrni} AS {alias}')
+        ven.append(f'{vnejsi or "u." + alias} AS {alias}')
+        if skupina:
+            grp.append(vnitrni)
+            ven_grp.append(f'u.{alias}')
+
+    if 'mesic' in dims:
+        # Měsíc B posunutý na měsíc A přes role r.b — viz _nakup_vyjezd_sql.
+        if s_b:
+            posun = (s_od // 100 - b_od // 100) * 12 + s_od % 100 - b_od % 100
+            join = ' CROSS JOIN (SELECT 0 AS b UNION ALL SELECT 1) r'
+            c_a, c_b, c_s = f'(r.b=0 AND {v_a})', f'(r.b=1 AND {v_b})', f'(r.b=0 AND {v_s})'
+        i = f'(o.rok*12+o.mesic-1+r.b*{posun})' if s_b else '(o.rok*12+o.mesic-1)'
+        udaj(f"CONCAT({i} DIV 12, 'M', LPAD(MOD({i}, 12) + 1, 2, '0'))", 'mesic')
+        poradi.append('u.mesic')
+        cols.append(('Měsíc', 'mesic', 'text', 9))
+    if 'divize' in dims:
+        udaj('o.divize', 'divize')
+        poradi.append('u.divize')
+        cols.append(('Divize', 'divize', 'text', 14))
+    if 'produkt' in dims:
+        udaj('o.kod', 'kod')
+        udaj('MAX(o.nazev)', 'nazev', 'MAX(u.nazev)', skupina=False)
+        cols += [('Kód', 'kod', 'text', 12), ('Název', 'nazev', 'text', 38)]
+    if 'dodavatel' in dims or 'produkt' in dims:
+        udaj('p.dodavatel', 'dodavatel')
+        udaj('MAX(p.dodavatel_nazev)', 'dodavatel_nazev', 'MAX(u.dodavatel_nazev)',
+             skupina=False)
+        if 'produkt' not in dims:
+            poradi.append('dodavatel_nazev')
+        cols += [('Dodavatel', 'dodavatel', 'text', 10),
+                 ('Dodavatel – název', 'dodavatel_nazev', 'text', 28)]
+    if 'sortiment' in dims:
+        udaj('p.sortiment_popis', 'sortiment')
+        if 'produkt' not in dims:
+            poradi.append('u.sortiment')
+        cols.append(('Popis sortimentu', 'sortiment', 'text', 28))
+    if 'nak' in dims or 'produkt' in dims:
+        udaj('p.nak', 'nak')
+        if 'produkt' not in dims and 'dodavatel' not in dims:
+            poradi.append('u.nak')
+        cols.append(('Nákupčí', 'nak', 'text', 8))
+
+    cisla = ['nc', 'nc_b'] + (['nc_s'] if castecne else []) \
+        + ['kc', 'kc_b'] + (['kc_s'] if castecne else [])
+
+    def vetev(tabulka, obrat, a, b, s, jn, kde_v, sel_v, grp_v):
+        # Druhá strana dostane nuly, ať mají obě větve stejné sloupce.
+        sumy = [f'SUM(CASE WHEN {a} THEN o.{obrat} ELSE 0 END)',
+                f'SUM(CASE WHEN {b} THEN o.{obrat} ELSE 0 END)']
+        if castecne:
+            sumy.append(f'SUM(CASE WHEN {s} THEN o.{obrat} ELSE 0 END)')
+        nuly = ['0'] * len(sumy)
+        hodnoty = sumy + nuly if obrat == 'obrat_nc' else nuly + sumy
+        casti = sel_v + [f'{h} AS {n}' for h, n in zip(hodnoty, cisla)]
+        return (f"SELECT {', '.join(casti)} FROM {tabulka} o "
+                f"LEFT JOIN lupa_nakup_produkt p ON p.kod = o.kod{jn} WHERE {kde_v}"
+                + (f" GROUP BY {', '.join(grp_v)}" if grp_v else ''))
+
+    kde, par1 = _nakup_where({k: f.get(k) for k in _PRODEJ_FILTRY}, kody, s_obdobim=False)
+    # Bez sloupců B data loňska vůbec nečteme — rychlejší a bez řádků jen z B.
+    kde_s = f'{kde} AND ({v_a} OR {v_b})' if s_b else f'{kde} AND {v_a}'
+    kde_r = f'{kde} AND ({c_a} OR {c_b})' if s_b else kde_s
+    vetve = [vetev(t, obrat, c_a, c_b, c_s, join, kde_r, sel, grp)
+             for t, obrat in (('lupa_prodej_obrat', 'obrat_nc'), ('lupa_nakup_obrat', 'obrat_kc'))]
+    souctem = [f'SUM(u.{n}) AS {n}' for n in cisla]
+    # Řazení od největšího prodeje v aktuálním období; skupiny jen při shodě.
+    sql = (f"SELECT {', '.join(ven + souctem)} FROM ({' UNION ALL '.join(vetve)}) u "
+           f"GROUP BY {', '.join(ven_grp)} ORDER BY {', '.join(['nc DESC', 'kc DESC'] + poradi)}")
+    # Celkový součet bez rolí — každý záznam jednou za A a jednou za B.
+    souhrn = [vetev(t, obrat, v_a, v_b, v_s, '', kde_s, [], [])
+              for t, obrat in (('lupa_prodej_obrat', 'obrat_nc'), ('lupa_nakup_obrat', 'obrat_kc'))]
+    souhrn_sql = f"SELECT {', '.join(souctem)} FROM ({' UNION ALL '.join(souhrn)}) u"
+    cols += [c for c in ((f'Prodej v NC {b_txt}', 'nc_b', 'money', 16),
+                         (f'Prodej v NC {a_txt}', 'nc', 'money', 16),
+                         (f'Prodej v NC {s_txt}', 'nc_s', 'money', 16),
+                         ('Rozdíl prodeje Kč', 'nc_rozdil', 'money', 14),
+                         ('Rozdíl prodeje %', 'nc_zmena', 'num', 11),
+                         (f'Nákup Kč {b_txt}', 'kc_b', 'money', 16),
+                         (f'Nákup Kč {a_txt}', 'kc', 'money', 16),
+                         (f'Nákup Kč {s_txt}', 'kc_s', 'money', 16),
+                         ('Rozdíl nákupu Kč', 'rozdil', 'money', 14),
+                         ('Rozdíl nákupu %', 'zmena', 'num', 11))
+             if ukazat(c[1])]
+    od_srov = s_od if castecne and 'mesic' in dims else None
+    return sql, souhrn_sql, par1 + par1, cols, od_srov
+
+
+def _prodej_dopocti(r, od_srov=None):
+    """Řádek prodeje dodavatelů: rozdíly A proti B zvlášť pro prodej a nákup.
+    Rozdíly ze srovnatelné části A (nc_s/kc_s), když je A delší než data dovolí."""
+    for k in ('nc', 'nc_b', 'nc_s', 'kc', 'kc_b', 'kc_s'):
+        if k in r or k in ('nc', 'nc_b', 'kc', 'kc_b'):
+            r[k] = round(float(r.get(k) or 0), 2)     # maže plovoucí šum součtů
+    nc_s, kc_s = r.get('nc_s', r['nc']), r.get('kc_s', r['kc'])
+    r['nc_rozdil'] = round(nc_s - r['nc_b'], 2)
+    r['nc_zmena'] = _zmena_pct(nc_s, r['nc_b'])
+    r['rozdil'] = round(kc_s - r['kc_b'], 2)
+    r['zmena'] = _zmena_pct(kc_s, r['kc_b'])
+    # Měsíc, jehož protějšek v datech není — srovnání prázdné, ne nula.
+    if od_srov and r.get('mesic') and (_obd_int(r['mesic']) or 0) < od_srov:
+        for k in ('nc_s', 'nc_b', 'nc_rozdil', 'nc_zmena', 'kc_s', 'kc_b', 'rozdil', 'zmena'):
+            r[k] = None
+    return r
+
+
+def _prodej_vyjezd_data(f, kody, limit):
+    """Náhled: prvních `limit` řádků + přesný počet v jednom průchodu (viz nákup)."""
+    sql, souhrn_sql, par, cols, od_srov = _prodej_vyjezd_sql(f, kody)
+    conn = intranet_data.get_db_connection()
+    if not conn:
+        raise RuntimeError('Není spojení s databází.')
+    rows, pocet = [], 0
+    try:
+        for r in _nakup_iter(conn, sql, par):
+            if pocet < limit:
+                rows.append(r)
+            pocet += 1
+        cur = conn.cursor(dictionary=True)
+        try:
+            cur.execute(souhrn_sql, par)
+            souhrn = cur.fetchone() or {}
+        finally:
+            cur.close()
+    finally:
+        conn.close()
+    return {'rows': [_prodej_dopocti(r, od_srov) for r in rows], 'cols': cols,
+            'total': _nakup_celkem(cols, _prodej_dopocti(souhrn)),
+            'celkem_radku': pocet}
+
+
+def _prodej_vyjezd_xlsx(f, kody, cesta, total):
+    sql, _souhrn_sql, par, cols, od_srov = _prodej_vyjezd_sql(f, kody)
+    conn = intranet_data.get_db_connection()
+    if not conn:
+        raise RuntimeError('Není spojení s databází.')
+    try:
+        radky = (_prodej_dopocti(r, od_srov) for r in _nakup_iter(conn, sql, par))
+        return _xlsx_na_disk(cesta, cols, radky, total, sheet='Prodej dodavatelů')
     finally:
         conn.close()
 
@@ -5604,10 +6097,11 @@ def _nakup_coldefs(cols):
                          'minWidth': min(230, max(100, sirka * 6 + 36)),
                          'flex': max(1, sirka // 8)})
             continue
-        desetin = 0 if typ == 'int' else (1 if field in ('zmena', 'zmena_mj', 'podil') else 2)
+        desetin = 0 if typ == 'int' else \
+            (1 if field in ('zmena', 'zmena_mj', 'nc_zmena', 'podil') else 2)
         c = {'headerName': nazev, 'field': field, 'type': 'numericColumn',
              'width': max(105, sirka * 9), ':valueFormatter': _fmt_js(desetin)}
-        if field in ('zmena', 'zmena_mj'):
+        if field in ('zmena', 'zmena_mj', 'nc_zmena'):
             c[':cellStyle'] = _STYL_ZMENA
         defs.append(c)
     return defs
@@ -5670,7 +6164,11 @@ def _nakup_tabulka_html(cols, rows, total=None, husta=False):
             + '</tr></thead><tbody>' + telo + '</tbody></table>')
 
 
-def _nakup_doc(nadpis, popis, uzivatel, telo, radku=None):
+_NAKUP_DOC_POZN = ('Odběry bez DPH podle dat GIST. Zkratka nákupčího a dodavatel '
+                   'jsou dopárované podle kódu produktu z DATA_POROVNANI.')
+
+
+def _nakup_doc(nadpis, popis, uzivatel, telo, radku=None, pozn=_NAKUP_DOC_POZN):
     e = html.escape
     meta = (f'<b>Vytiskl:</b> {e(uzivatel or "")}<br>'
             f'<b>Datum:</b> {datetime.datetime.now():%d.%m.%Y %H:%M}'
@@ -5682,8 +6180,7 @@ def _nakup_doc(nadpis, popis, uzivatel, telo, radku=None):
             '<div class="firma">JIP východočeská, a.s.</div>'
             f'</div><div class="meta">{meta}</div></div>'
             f'<div class="filtr">{e(popis or "")}</div>' + telo +
-            '<div class="pozn">Odběry bez DPH podle dat GIST. Zkratka nákupčího a dodavatel '
-            'jsou dopárované podle kódu produktu z DATA_POROVNANI.</div>'
+            f'<div class="pozn">{e(pozn)}</div>'
             '</div></body></html>')
 
 
@@ -5695,6 +6192,20 @@ def _nakup_vyjezd_html(stav, uzivatel):
     return _nakup_doc('výjezd', stav['popis'], uzivatel,
                       _nakup_tabulka_html(cols, stav['rows'], stav['total']),
                       radku=len(stav['rows']))
+
+
+def _prodej_vyjezd_html(stav, uzivatel):
+    # 10 číselných sloupců + dodavatel: kód vedle názvu se na A4 nevejde (viz výjezd).
+    sloupce = stav['cols']
+    s_nazvem = any(c[1] == 'dodavatel_nazev' for c in sloupce)
+    cols = [c for c in sloupce if not (c[1] == 'dodavatel' and s_nazvem)]
+    return _nakup_doc('prodej dodavatelů', stav['popis'], uzivatel,
+                      _nakup_tabulka_html(cols, stav['rows'], stav['total'],
+                                          husta=len(cols) > 9),
+                      radku=len(stav['rows']),
+                      pozn='Prodej v NC bez DPH a nákup (odběry) v Kč bez DPH podle dat GIST. '
+                           'Dodavatel a zkratka nákupčího jsou dopárované podle kódu produktu '
+                           'z DATA_POROVNANI.')
 
 
 def _nakup_srovnani_html(d, popis, uzivatel):
@@ -5814,6 +6325,7 @@ def _vykresli_nakup(user_id, user_name, vsechna_prava):
     vidi = kody is None or bool(kody)
     nakup_doparuj_je_li_treba()
     mesice = _nakup_mesice()
+    prodej_mesice = _prodej_mesice()
 
     @ui.refreshable
     def zalozky(volby):
@@ -5823,11 +6335,14 @@ def _vykresli_nakup(user_id, user_name, vsechna_prava):
                 .classes('w-full border-b border-gray-200') as taby:
             ui.tab('vyjezdy', label='📄 Výjezdy')
             ui.tab('srovnani', label='📊 Srovnání dodavatelů')
+            ui.tab('prodej', label='🏷️ Prodej dodavatelů')
         with ui.tab_panels(taby, value='vyjezdy').classes('w-full'):
             with ui.tab_panel('vyjezdy').classes('px-0'):
                 _nakup_vyjezdy(user_id, user_name, kody, mesice, volby)
             with ui.tab_panel('srovnani').classes('px-0'):
                 _nakup_srovnani(user_id, user_name, kody, mesice, volby)
+            with ui.tab_panel('prodej').classes('px-0'):
+                _prodej_vyjezd(user_id, user_name, kody, prodej_mesice, _prodej_volby(volby))
 
     if mesice and vidi and kody is None:
         r = _dotaz('SELECT SUM(o.obrat_kc), SUM(CASE WHEN p.dodavatel IS NULL '
@@ -6025,6 +6540,181 @@ def _nakup_vyjezdy(user_id, user_name, kody, mesice, volby):
                                                 cesta, stav['total'])
             _stahni_soubor(cesta, jmeno)
             await asyncio.to_thread(zapis_log, user_id, user_name, 'nakup_export_xlsx', '',
+                                    stav['popis'], pocet)
+        except Exception as e:
+            ui.notify(f'Export selhal: {e}', type='negative', multi_line=True)
+        finally:
+            pozn.dismiss()
+
+    btn_nacti.on_click(_bez_klienta(nacti))
+    btn_tisk.on_click(_bez_klienta(tisk))
+    btn_pdf.on_click(_bez_klienta(export_pdf))
+    btn_xlsx.on_click(_bez_klienta(export_xlsx))
+
+
+def _prodej_vyjezd(user_id, user_name, kody, mesice, volby):
+    """Záložka Prodej dodavatelů — výjezd prodeje v NC vedle nákupu. Filtry
+    a seskupení jako Výjezdy, bez pobočky, odběratele a hledání produktu."""
+    filtr_klic = f'lupa_prodej_vyjezd_{user_id}'
+    ulozeny = app.storage.user.get(filtr_klic) or {}
+    stav = {'rows': [], 'cols': [], 'total': {}, 'celkem_radku': 0, 'filtr': None, 'popis': ''}
+
+    hotove = _nakup_hotove(mesice)
+    posl = hotove[-1] if hotove else None
+    prvni = hotove[0] if hotove else None
+    prvni_dat = _prodej_prvni()                   # dřív srovnávat nejde
+
+    def mesic(klic, vychozi):
+        v = ulozeny.get(klic)
+        return v if v in hotove else vychozi
+
+    dims = dict(_PRODEJ_DIMENZE)
+    srov = dict(_PRODEJ_SROVNANI)
+    with ui.row().classes('w-full items-end gap-3 mb-2 flex-wrap'):
+        sel_od = _nakup_sel('Od měsíce', mesice, mesic('od', posl))
+        sel_do = _nakup_sel('Do měsíce', mesice, mesic('do', posl))
+        ui.label('Srovnat:').classes('text-sm text-gray-600 self-center ml-2')
+        tgl = ui.toggle({'rok': 'Rok/rok', 'mesic': 'Měsíc/měsíc', 'vlastni': 'Vlastní'},
+                        value=ulozeny.get('srovnat') if ulozeny.get('srovnat') in
+                        ('rok', 'mesic', 'vlastni') else 'rok') \
+            .props('no-caps unelevated dense toggle-color=indigo-7').classes('self-center')
+        sel_b_od = _nakup_sel('Srovnat od', mesice, mesic('b_od', prvni))
+        sel_b_do = _nakup_sel('do', mesice, mesic('b_do', prvni))
+        b_popis = ui.label('').classes('text-xs text-gray-500 self-center')
+    with ui.row().classes('w-full items-end gap-3 mb-2 flex-wrap'):
+        sel_div = _nakup_multi('Divize', volby['divize'], ulozeny.get('divize'), 170)
+        sel_dod = _nakup_multi('Dodavatel', volby['dodavatel'], ulozeny.get('dodavatel'), 300)
+        sel_nak = _nakup_multi('Nákupčí', volby['nak'], ulozeny.get('nak'), 140)
+        ulozene_sl = ulozeny.get('sloupce') if 'dims' in ulozeny else None
+        sel_dims = ui.select({**dims, **srov}, label='Seskupit podle', multiple=True,
+                             value=[d for d in (ulozeny.get('dims') or _PRODEJ_DIMENZE_VYCHOZI)
+                                    if d in dims]
+                             + [k for k in srov if ulozene_sl is None or k in ulozene_sl]) \
+            .props('dense outlined options-dense use-chips').style('min-width: 340px') \
+            .tooltip('Řádek = kombinace zvolených údajů. Volby od „Prodej v NC předešlý (Kč)“ '
+                     'dál jen volí sloupce s čísly (předešlé období podle přepínače Srovnat).')
+    with ui.row().classes('w-full items-center gap-2 mb-3 flex-wrap'):
+        btn_nacti = ui.button('Generovat přehled', icon='play_arrow') \
+            .props('unelevated color=indigo-7')
+        btn_tisk = ui.button('Tisk', icon='print').props('outline color=indigo-7')
+        btn_pdf = ui.button('PDF', icon='picture_as_pdf').props('outline color=red-7')
+        btn_xlsx = ui.button('Excel', icon='table_view').props('outline color=green-7') \
+            .tooltip('Celý přehled bez omezení počtu řádků.')
+    exporty = (btn_tisk, btn_pdf, btn_xlsx)
+    for b in exporty:
+        b.disable()
+    vysledek = ui.column().classes('w-full')
+    with vysledek:
+        ui.label('Zvolte filtr a seskupení (výchozí je dodavatel) a klikněte na '
+                 'Generovat přehled.').classes('text-sm text-gray-400')
+
+    def soucasny_filtr():
+        return {'od': sel_od.value, 'do': sel_do.value, 'srovnat': tgl.value,
+                'b_od': sel_b_od.value, 'b_do': sel_b_do.value,
+                'divize': _nakup_vybrane(sel_div, volby['divize']),
+                'dodavatel': _nakup_vybrane(sel_dod, volby['dodavatel']),
+                'nak': _nakup_vybrane(sel_nak, volby['nak']),
+                'dims': [v for v in (sel_dims.value or []) if v in dims],
+                'sloupce': [v for v in (sel_dims.value or []) if v in srov]}
+
+    def prepni_b():
+        vlastni = tgl.value == 'vlastni'
+        sel_b_od.set_visibility(vlastni)
+        sel_b_do.set_visibility(vlastni)
+        if vlastni or not sel_od.value:
+            b_popis.text = ''
+            return
+        b_popis.text = _nakup_srovnani_popis(soucasny_filtr(), 0, prvni_dat)
+
+    for prvek in (tgl, sel_od, sel_do):
+        prvek.on_value_change(lambda _e: prepni_b())
+    prepni_b()
+
+    def vykresli():
+        vysledek.clear()
+        rows = stav['rows']
+        for b in exporty:
+            b.set_enabled(bool(rows))
+        with vysledek:
+            if not rows:
+                with ui.column().classes('items-center py-16 gap-2 w-full'):
+                    ui.icon('search_off', size='4rem', color='grey-3')
+                    ui.label('Filtru nic neodpovídá').classes('text-lg font-semibold text-gray-400')
+                return
+            if stav['celkem_radku'] > len(rows):
+                ui.label(f"Náhled ukazuje prvních {len(rows):,} z {stav['celkem_radku']:,} "
+                         'řádků — Excel obsahuje vše.'.replace(',', ' ')) \
+                    .classes('text-xs text-amber-700 mb-1')
+            _grid({**_GRID_ZAKLAD, 'columnDefs': _nakup_coldefs(stav['cols']), 'rowData': rows,
+                   'pinnedBottomRowData': [stav['total']]}, filtry=True) \
+                .classes('w-full').style('height: 65vh')
+
+    async def nacti():
+        f = soucasny_filtr()
+        if not f['dims']:
+            ui.notify('Vyberte aspoň jeden údaj v „Seskupit podle“.', type='warning')
+            return
+        app.storage.user[filtr_klic] = f
+        dlg, _kruh, _popisek = prekryv_kolecko('Generuji přehled…', procenta=False)
+        dlg.open()
+        try:
+            data = await asyncio.to_thread(_prodej_vyjezd_data, f, kody, _STROP_NAHLED)
+        except Exception as e:
+            print(f'[lupa] prodej dodavatelů: {e}')
+            ui.notify(f'Přehled se nepodařilo načíst: {e}', type='negative', multi_line=True)
+            return
+        finally:
+            _tise(dlg.close)
+        stav.update(data)
+        stav['filtr'] = f
+        stav['popis'] = _nakup_popis(f, volby, kody, dimenze=_PRODEJ_DIMENZE)
+        vykresli()
+        await asyncio.to_thread(zapis_log, user_id, user_name, 'prodej_nahled', '',
+                                stav['popis'], stav['celkem_radku'])
+
+    def vejde_se_do_pdf():
+        if stav['celkem_radku'] > _STROP_PDF:
+            ui.notify(f"Tisk a PDF zvládnou {_STROP_PDF} řádků, přehled jich má "
+                      f"{stav['celkem_radku']}. Zpřesněte filtr nebo seskupení, "
+                      'případně použijte Excel.', type='warning', multi_line=True)
+            return False
+        return True
+
+    async def tisk():
+        if not stav['rows'] or not vejde_se_do_pdf():
+            return
+        _nakup_tisk(_prodej_vyjezd_html(stav, user_name))
+        await asyncio.to_thread(zapis_log, user_id, user_name, 'prodej_tisk', '',
+                                stav['popis'], len(stav['rows']))
+
+    async def export_pdf():
+        if not stav['rows'] or not vejde_se_do_pdf():
+            return
+        jmeno = _nakup_jmeno('prodej') + '.pdf'
+        pozn = ui.notification('Připravuji PDF…', spinner=True, timeout=None)
+        try:
+            data = await _render_pdf(_prodej_vyjezd_html(stav, user_name), jmeno, pozn)
+            _stahni_bajty(data, jmeno)
+            await asyncio.to_thread(zapis_log, user_id, user_name, 'prodej_export_pdf', '',
+                                    stav['popis'], len(stav['rows']))
+        except Exception as e:
+            ui.notify(f'PDF se nepodařilo vytvořit: {e}', type='negative', multi_line=True,
+                      timeout=15000)
+        finally:
+            pozn.dismiss()
+
+    async def export_xlsx():
+        if not stav['rows']:
+            return
+        jmeno = _nakup_jmeno('prodej') + '.xlsx'
+        cesta = _tmp_cesta(jmeno)
+        pozn = ui.notification('Sestavuji Excel…', spinner=True, timeout=None)
+        try:
+            async with _EXPORT_SEM:
+                pocet = await asyncio.to_thread(_prodej_vyjezd_xlsx, stav['filtr'], kody,
+                                                cesta, stav['total'])
+            _stahni_soubor(cesta, jmeno)
+            await asyncio.to_thread(zapis_log, user_id, user_name, 'prodej_export_xlsx', '',
                                     stav['popis'], pocet)
         except Exception as e:
             ui.notify(f'Export selhal: {e}', type='negative', multi_line=True)
