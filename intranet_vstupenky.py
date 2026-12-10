@@ -80,6 +80,8 @@ def inicializace_db():
                 prodejni_kanal VARCHAR(40),
                 prodejni_kanal_popis VARCHAR(255),
                 typ_platice VARCHAR(120),
+                popis VARCHAR(255),
+                pr_kanal VARCHAR(40),
                 obrat_kc DOUBLE NULL,
                 obrat_mesice VARCHAR(40),
                 pocet INT NOT NULL DEFAULT 1,
@@ -97,8 +99,9 @@ def inicializace_db():
                 INDEX idx_stav (stav)
             ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
         """)
-        # Migrace: stav „zpracováno" (tabulka vytvořená před jeho zavedením).
-        for col, typ in (('zpracoval_jmeno', 'VARCHAR(255)'), ('zpracovano', 'DATETIME NULL')):
+        # Migrace: stav „zpracováno" + Popis/Pr.kanál z číselníku (sloupce přidané později).
+        for col, typ in (('zpracoval_jmeno', 'VARCHAR(255)'), ('zpracovano', 'DATETIME NULL'),
+                         ('popis', 'VARCHAR(255)'), ('pr_kanal', 'VARCHAR(40)')):
             cur.execute("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE "
                         "TABLE_SCHEMA=DATABASE() AND TABLE_NAME='asm_vstupenky' AND "
                         "COLUMN_NAME=%s", (col,))
@@ -198,6 +201,10 @@ def dohledej(ico_vstup, user_id, prava):
                     if intranet_asm._kod_pobocky(v.get('prodejni_doba')) in ('', *pobocky)]
         if not varianty:
             return [], VAROVANI_POBOCKA
+    # Popis / Pr.kanál z číselníku prodejních kanálů (Analytické odd. → Import) dle ID
+    cis = intranet_asm.ciselnik_kanalu()
+    for v in varianty:
+        v['popis'], v['pr_kanal'] = cis.get(str(v.get('id_kontakt') or '').strip().upper(), ('', ''))
     return varianty, ''
 
 
@@ -213,6 +220,8 @@ def udaje_zakaznika(v) -> dict:
         'prodejni_kanal': kanal,
         'prodejni_kanal_popis': popis,
         'typ_platice': v.get('typ_platice') or '',
+        'popis': v.get('popis') or '',
+        'pr_kanal': v.get('pr_kanal') or '',
     }
 
 
@@ -220,11 +229,12 @@ def uloz_zadost(z, obrat, pocet, poznamka, user_id, user_name) -> int:
     kc, mesice = obrat if obrat is not None else (None, '')
     lid, _ = _sql(
         'INSERT INTO asm_vstupenky (ico, jmeno, k_jmeno, k_ulice, k_mesto, k_psc, '
-        'prodejni_kanal, prodejni_kanal_popis, typ_platice, obrat_kc, obrat_mesice, '
-        'pocet, poznamka, zadatel_id, zadatel_jmeno) '
-        'VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)',
+        'prodejni_kanal, prodejni_kanal_popis, typ_platice, popis, pr_kanal, obrat_kc, '
+        'obrat_mesice, pocet, poznamka, zadatel_id, zadatel_jmeno) '
+        'VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)',
         (z['ico'], z['jmeno'], z['k_jmeno'], z['k_ulice'], z['k_mesto'], z['k_psc'],
-         z['prodejni_kanal'], z['prodejni_kanal_popis'], z['typ_platice'], kc, mesice,
+         z['prodejni_kanal'], z['prodejni_kanal_popis'], z['typ_platice'],
+         z['popis'], z['pr_kanal'], kc, mesice,
          pocet, poznamka or None, user_id, user_name))
     return lid
 
@@ -266,13 +276,111 @@ def zpracuj(zid, kdo) -> bool:
     return n == 1
 
 
+# ── Import z Excelu (jen Kontrola) ──
+def _bunka_ico(v) -> str:
+    """IČO z buňky. Číselná buňka (Excel ořízl úvodní nuly) se doplní na 8 míst."""
+    if v is None:
+        return ''
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and float(v).is_integer():
+        return str(int(v)).zfill(8)
+    return str(v).strip().upper()
+
+
+def _bunka_pocet(v):
+    """Celé číslo z buňky, jinak None."""
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        f = float(v) if isinstance(v, (int, float)) else float(str(v).strip().replace(',', '.'))
+    except ValueError:
+        return None
+    return int(f) if f.is_integer() else None
+
+
+def priprav_import(raw: bytes):
+    """Načte .xlsx (1. list: sloupec A = počet vstupenek, B = IČO; úvodní řádek
+    s nečíselným počtem = hlavička) a dohledá zákazníky. Vrací (ok, chyby):
+      ok    = [(radek, z, pocet, obrat)] — připraveno k zápisu,
+      chyby = [(radek, ico, duvod)].
+    IČO se páruje PŘESNĚ na IČ 10 v Kontaktních údajích VO (zadané IČ 8 = řádek
+    bez přípony). Bez filtru poboček — importuje jen Kontrola, která vidí vše."""
+    import openpyxl
+    import intranet_asm   # tady: intranet_asm importuje tento modul
+    wb = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
+    try:
+        radky = [(i, (r + (None, None))[0], (r + (None, None))[1])
+                 for i, r in enumerate(wb.worksheets[0].iter_rows(
+                     min_col=1, max_col=2, values_only=True), start=1)]
+    finally:
+        wb.close()
+    cis = intranet_asm.ciselnik_kanalu()
+    varianty_ico8 = {}
+    ok, chyby = [], []
+    for i, a, b in radky:
+        if all(x is None or not str(x).strip() for x in (a, b)):
+            continue
+        pocet = _bunka_pocet(a)
+        if pocet is None and not ok and not chyby:
+            continue                          # hlavička („Pozvání navíc | IČO")
+        ico = _bunka_ico(b)
+        if not ico:
+            chyby.append((i, '', 'Chybí IČO.'))
+            continue
+        if pocet is None or not 1 <= pocet <= MAX_POCET:
+            chyby.append((i, ico, f'Počet vstupenek musí být celé číslo 1–{MAX_POCET}.'))
+            continue
+        if ico[:8] not in varianty_ico8:
+            varianty_ico8[ico[:8]] = intranet_asm._kontakty_dle_ico8(ico[:8])[1]
+        v = next((x for x in varianty_ico8[ico[:8]]
+                  if str(x.get('ico') or '').strip().upper() == ico), None)
+        if not v:
+            chyby.append((i, ico, 'IČO nebylo nalezeno v Kontaktních údajích VO.'))
+            continue
+        v['popis'], v['pr_kanal'] = cis.get(
+            str(v.get('id_kontakt') or '').strip().upper(), ('', ''))
+        ok.append((i, udaje_zakaznika(v), pocet, obrat_z_lupy(v['ico'])))
+    return ok, chyby
+
+
+def zapis_import(polozky, poznamka, user_id, user_name) -> int:
+    """Zapíše připravené řádky rovnou jako zpracované — importující je žadatel,
+    schvalovatel i zpracovatel. Vše v jedné transakci; vrací počet žádostí."""
+    hodnoty = []
+    for _radek, z, pocet, obrat in polozky:
+        kc, mesice = obrat if obrat is not None else (None, '')
+        hodnoty.append((z['ico'], z['jmeno'], z['k_jmeno'], z['k_ulice'], z['k_mesto'],
+                        z['k_psc'], z['prodejni_kanal'], z['prodejni_kanal_popis'],
+                        z['typ_platice'], z['popis'], z['pr_kanal'], kc, mesice, pocet,
+                        poznamka or None, user_id, user_name, user_name, user_name))
+    conn = intranet_data.get_db_connection()
+    if not conn:
+        raise RuntimeError('Databáze není dostupná.')
+    try:
+        cur = conn.cursor()
+        cur.executemany(
+            'INSERT INTO asm_vstupenky (ico, jmeno, k_jmeno, k_ulice, k_mesto, k_psc, '
+            'prodejni_kanal, prodejni_kanal_popis, typ_platice, popis, pr_kanal, obrat_kc, '
+            'obrat_mesice, pocet, poznamka, zadatel_id, zadatel_jmeno, '
+            'stav, rozhodl_jmeno, rozhodnuto, zpracoval_jmeno, zpracovano) '
+            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,"
+            "'zpracovano',%s,NOW(),%s,NOW())", hodnoty)
+        conn.commit()
+        return len(hodnoty)
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
 _EXPORT_SLOUPCE = (
     ('id', 'Č. žádosti'), ('stav', 'Stav'), ('zadano', 'Zadáno'), ('zadatel_jmeno', 'Žadatel'),
     ('ico', 'IČO'), ('jmeno', 'Jméno'), ('k_jmeno', 'K Jméno'), ('k_ulice', 'K Ulice'),
-    ('k_mesto', 'K Město'), ('k_psc', 'K PSČ'), ('prodejni_kanal', 'Prodejní kanál'),
-    ('prodejni_kanal_popis', 'Prodejní kanál – popis'), ('typ_platice', 'Typ plátce'),
+    ('k_mesto', 'K Město'), ('k_psc', 'K PSČ'), ('prodejni_kanal', 'Číslo pobočky'),
+    ('prodejni_kanal_popis', 'Název pobočky'), ('typ_platice', 'Typ plátce'),
+    ('popis', 'Popis'), ('pr_kanal', 'Pr.kanál'),
     ('obrat_kc', f'Obrat {ROK_OBRATU} (Kč)'), ('obrat_mesice', 'Obrat – měsíce'),
-    ('pocet', 'Počet vstupenek'), ('poznamka', 'Poznámka'), ('rozhodl_jmeno', 'Rozhodl(a)'),
+    ('pocet', 'Počet vstupenek'), ('poznamka', 'Důvod žádosti'), ('rozhodl_jmeno', 'Rozhodl(a)'),
     ('rozhodnuto', 'Rozhodnuto'), ('duvod', 'Důvod zamítnutí'),
     ('zpracoval_jmeno', 'Zpracoval(a)'), ('zpracovano', 'Zpracováno'))
 
@@ -342,10 +450,12 @@ def _obrat_text(z, maskovat=False) -> str:
 def _shrnuti(z) -> str:
     radky = [('IČO', z.get('ico')), ('Jméno', z.get('jmeno')), ('K Jméno', z.get('k_jmeno')),
              ('K Ulice', z.get('k_ulice')), ('K Město', z.get('k_mesto')), ('K PSČ', z.get('k_psc')),
-             ('Prodejní kanál', z.get('prodejni_kanal')),
-             ('Prodejní kanál – popis', z.get('prodejni_kanal_popis')),
-             ('Typ plátce', z.get('typ_platice')), (f'Obrat {ROK_OBRATU}', _obrat_text(z)),
-             ('Počet vstupenek', z.get('pocet')), ('Poznámka', z.get('poznamka')),
+             ('Číslo pobočky', z.get('prodejni_kanal')),
+             ('Název pobočky', z.get('prodejni_kanal_popis')),
+             ('Typ plátce', z.get('typ_platice')),
+             ('Popis', z.get('popis')), ('Pr.kanál', z.get('pr_kanal')),
+             (f'Obrat {ROK_OBRATU}', _obrat_text(z)),
+             ('Počet vstupenek', z.get('pocet')), ('Důvod žádosti', z.get('poznamka')),
              ('Žadatel', z.get('zadatel_jmeno'))]
     return '\n'.join(f'{k}: {v}' for k, v in radky if v not in (None, ''))
 
@@ -406,8 +516,9 @@ def _dt(d) -> str:
 
 
 _POLE = (('jmeno', 'Jméno'), ('k_jmeno', 'K Jméno'), ('k_ulice', 'K Ulice'),
-         ('k_mesto', 'K Město'), ('k_psc', 'K PSČ'), ('prodejni_kanal', 'Prodejní kanál'),
-         ('prodejni_kanal_popis', 'Prodejní kanál – popis'), ('typ_platice', 'Typ plátce'))
+         ('k_mesto', 'K Město'), ('k_psc', 'K PSČ'), ('prodejni_kanal', 'Číslo pobočky'),
+         ('prodejni_kanal_popis', 'Název pobočky'), ('typ_platice', 'Typ plátce'),
+         ('popis', 'Popis'), ('pr_kanal', 'Pr.kanál'))
 
 
 async def vykresli_vstupenky(user_id, user_name, vsechna_prava, deep_id=None):
@@ -482,7 +593,7 @@ async def vykresli_vstupenky(user_id, user_name, vsechna_prava, deep_id=None):
                     ui.label('Počet vstupenek').classes('text-xs text-gray-500')
                     ui.label(str(z['pocet'])).classes('text-gray-800 font-medium')
             if z.get('poznamka'):
-                ui.label('Poznámka').classes('text-xs text-gray-500 mt-2')
+                ui.label('Důvod žádosti').classes('text-xs text-gray-500 mt-2')
                 ui.label(z['poznamka']).classes('text-gray-800 whitespace-pre-wrap')
             if z['stav'] != 'ceka':
                 ui.separator()
@@ -598,7 +709,7 @@ async def vykresli_vstupenky(user_id, user_name, vsechna_prava, deep_id=None):
                 obrat_info.set_visibility(False)
                 pocet_w = ui.number('Počet vstupenek *', value=1, min=1, max=MAX_POCET,
                                     precision=0).props('outlined dense')
-            pozn_w = ui.textarea('Poznámka').props('outlined autogrow').classes('w-full')
+            pozn_w = ui.textarea('Důvod žádosti *').props('outlined autogrow').classes('w-full')
 
             def _vypln(v):
                 sv['vybrany'] = v
@@ -689,9 +800,13 @@ async def vykresli_vstupenky(user_id, user_name, vsechna_prava, deep_id=None):
                 if not 1 <= pocet <= MAX_POCET:
                     ui.notify(f'Počet vstupenek musí být 1–{MAX_POCET}.', type='warning')
                     return
+                duvod = (pozn_w.value or '').strip()
+                if not duvod:
+                    ui.notify('Vyplňte důvod žádosti.', type='warning', position='top')
+                    return
                 z = udaje_zakaznika(next(x for x in varianty if x['ico'] == v['ico']))
                 zid = await asyncio.to_thread(uloz_zadost, z, sv['obrat'], pocet,
-                                              (pozn_w.value or '').strip(), user_id, user_name)
+                                              duvod, user_id, user_name)
                 _na_pozadi(notifikuj_novou, zid)
                 intranet_logger.log_activity(user_name, 'Podání žádosti',
                                              f"Vstupenky Veletrh: žádost č. {zid} ({z['ico']})")
@@ -729,6 +844,98 @@ async def vykresli_vstupenky(user_id, user_name, vsechna_prava, deep_id=None):
         ui.download.content(obsah, nazev,
                             'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
 
+    # ── Import z Excelu (jen Kontrola) → rovnou „Zpracováno" ──
+    def _import():
+        if not kontrola:
+            return
+        import intranet_asm   # tady: intranet_asm importuje tento modul
+        sv = {'ok': [], 'soubor': '', 'bezi': False}
+        with host, ui.dialog() as dlg, ui.card().classes('w-[820px] max-w-full'):
+            ui.label('Import žádostí z Excelu').classes('text-xl font-bold')
+            ui.label('1. list: sloupec A = počet vstupenek, sloupec B = IČO (IČ 10 přesně '
+                     'jako v Kontaktních údajích VO). Úvodní řádek s hlavičkou se přeskočí. '
+                     'Importované žádosti se uloží rovnou ve stavu Zpracováno.') \
+                .classes('text-sm text-gray-600')
+            info = ui.label('').classes('text-sm font-semibold')
+            nahled = ui.column().classes('w-full gap-2')
+            pozn_w = ui.input('Důvod žádosti (u všech importovaných)',
+                              value='Import z Excelu').props('outlined dense').classes('w-full')
+
+            async def _nahraj(e):
+                raw, jmeno = await intranet_asm._precti_upload(e, upl)
+                if raw is None:
+                    return
+                info.set_text('Načítám a dohledávám zákazníky…')
+                nahled.clear()
+                sv['ok'] = []
+                btn.disable()
+                try:
+                    ok, chyby = await asyncio.to_thread(priprav_import, raw)
+                except Exception as ex:
+                    info.set_text('')
+                    ui.notify(f'Soubor nejde načíst: {ex}', type='negative')
+                    return
+                sv['ok'], sv['soubor'] = ok, jmeno or ''
+                info.set_text(f'{jmeno}: připraveno {len(ok)} žádostí '
+                              f'({sum(p for _, _, p, _ in ok)} vstupenek)'
+                              + (f', {len(chyby)} řádků nelze importovat' if chyby else '') + '.')
+                with nahled:
+                    if chyby:
+                        with ui.column().classes('w-full gap-0 p-2 rounded bg-red-50'):
+                            ui.label('Tyto řádky se neimportují:') \
+                                .classes('text-sm font-semibold text-red-700')
+                            for radek, ico, duvod in chyby:
+                                ui.label(f'Řádek {radek}: {ico or "—"} — {duvod}') \
+                                    .classes('text-sm text-red-700')
+                    if ok:
+                        ui.table(
+                            columns=[{'name': k, 'label': lbl, 'field': k, 'align': 'left'}
+                                     for k, lbl in (('radek', 'Řádek'), ('ico', 'IČO'),
+                                                    ('jmeno', 'Jméno'), ('pobocka', 'Pobočka'),
+                                                    ('pocet', 'Počet'))],
+                            rows=[{'radek': r, 'ico': z['ico'],
+                                   'jmeno': z['k_jmeno'] or z['jmeno'],
+                                   'pobocka': ' '.join(x for x in (z['prodejni_kanal'],
+                                                                   z['prodejni_kanal_popis']) if x),
+                                   'pocet': p} for r, z, p, _ in ok],
+                            row_key='radek', pagination=10) \
+                            .props('dense flat bordered').classes('w-full')
+                btn.set_text(f'Importovat {len(ok)} žádostí')
+                btn.set_enabled(bool(ok))
+
+            upl = ui.upload(label='Vybrat soubor (.xlsx)', on_upload=_nahraj, auto_upload=True,
+                            max_file_size=10_000_000).props('accept=".xlsx" flat dense') \
+                .classes('w-full')
+
+            async def _spust():
+                if sv['bezi'] or not sv['ok']:
+                    return
+                sv['bezi'] = True
+                btn.disable()
+                try:
+                    n = await asyncio.to_thread(zapis_import, sv['ok'],
+                                                (pozn_w.value or '').strip(), user_id, user_name)
+                except Exception as ex:
+                    sv['bezi'] = False
+                    btn.enable()
+                    ui.notify(f'Import selhal, nic se neuložilo: {ex}', type='negative')
+                    return
+                intranet_logger.log_activity(
+                    user_name, 'Formuláře ASM',
+                    f"Vstupenky Veletrh: import z Excelu {sv['soubor']} — {n} žádostí (zpracováno)")
+                ui.notify(f'Importováno {n} žádostí ve stavu Zpracováno.',
+                          type='positive', position='top')
+                dlg.close()
+                _prepni(sekce='kontrola', filtr='zpracovano')
+
+            with ui.row().classes('w-full justify-end gap-2 mt-2'):
+                ui.button('Zrušit', on_click=dlg.close).props('flat')
+                btn = ui.button('Importovat', icon='upload', on_click=_spust) \
+                    .props('color=primary')
+                btn.disable()
+        dlg.on('hide', dlg.delete)
+        dlg.open()
+
     @ui.refreshable
     async def _seznam():
         moje = stav['sekce'] == 'moje'
@@ -748,6 +955,8 @@ async def vykresli_vstupenky(user_id, user_name, vsechna_prava, deep_id=None):
                     .props('no-caps rounded unelevated')
             ui.space()
             if not moje:
+                ui.button('Import z Excelu', icon='upload', on_click=_import) \
+                    .props('outline no-caps')
                 ui.button('Export do Excelu', icon='download', on_click=_export) \
                     .props('outline no-caps')
             if zadatel:

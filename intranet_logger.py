@@ -15,6 +15,7 @@ from contextlib import closing, suppress
 import intranet_data
 import intranet_halloween
 import intranet_mikulas
+import intranet_vanoce
 from intranet_ui_utils import refreshable_na_klienta
 from nicegui.element import Element
 
@@ -51,6 +52,9 @@ PRIKAZY = {
     '/mikulas on': 'Zapne mikulášský vzhled přihlašovací stránky (i mimo 1.–6. prosince)',
     '/mikulas off': 'Vypne mikulášský vzhled přihlašovací stránky (i v prosinci)',
     '/mikulas auto': 'Mikulášský vzhled zase řídí datum — zapnutý 1.–6. prosince',
+    '/vanoce on': 'Zapne vánoční vzhled přihlašovací stránky (i mimo 7. 12. – 6. 1.)',
+    '/vanoce off': 'Vypne vánoční vzhled přihlašovací stránky (i o Vánocích)',
+    '/vanoce auto': 'Vánoční vzhled zase řídí datum — zapnutý 7. prosince – 6. ledna',
 }
 
 _EMAIL_RE = re.compile(r'[\w.+-]+@[\w.-]+\.\w+')
@@ -1168,6 +1172,24 @@ def vykresli_logy(user_name, vsechna_prava):
         ui.notify(f'Mikulášský vzhled přihlašovací stránky {stav}.',
                   type='info', position='top')
 
+    def _nastav_vanoce(volba):
+        # Stejně jako /halloween a /mikulas: globálně pro všechny, uloží se do nastavení portálu.
+        intranet_vanoce.nastav_rezim({'on': True, 'off': False, 'auto': None}[volba])
+        if volba == 'auto':
+            stav = ('řízen datem (zapnutý 7. prosince – 6. ledna) — teď '
+                    + ('zapnutý' if intranet_vanoce.je_vanoce() else 'vypnutý'))
+        else:
+            stav = 'zapnut' if volba == 'on' else 'vypnut'
+        if volba != 'off' and intranet_vanoce.je_vanoce():
+            if intranet_halloween.je_halloween():
+                stav += ' (teď ale vládne halloween — ten má přednost)'
+            elif intranet_mikulas.je_mikulas():
+                stav += ' (teď ale vládne Mikuláš — ten má přednost)'
+        log_activity(user_name, 'Vánoce',
+                     f'Příkaz /vanoce {volba} — vánoční vzhled přihlašovací stránky {stav}')
+        ui.notify(f'Vánoční vzhled přihlašovací stránky {stav}.',
+                  type='info', position='top')
+
     def _muze_menit_moduly():
         # Konzoli vidí i právo admin_logy, ale moduly patří pod „Nastavení portálu"
         # (právo mysql). Bez téhle kontroly by konzole obešla oprávnění z UI.
@@ -1232,6 +1254,7 @@ def vykresli_logy(user_name, vsechna_prava):
         hledat_input.value = ''
         prikaz = re.sub(r'^/haloween\b', '/halloween', prikaz)  # i s jedním „l"
         prikaz = re.sub(r'^/mikul[aá][sš]\b', '/mikulas', prikaz)  # i s diakritikou
+        prikaz = re.sub(r'^/v[aá]no[cč]e\b', '/vanoce', prikaz)
         if prikaz == '/reboot':
             _potvrd_reboot()
         elif prikaz == '/dark-mode on':
@@ -1244,6 +1267,8 @@ def vykresli_logy(user_name, vsechna_prava):
             _nastav_halloween(prikaz.split()[1])
         elif prikaz in ('/mikulas on', '/mikulas off', '/mikulas auto'):
             _nastav_mikulase(prikaz.split()[1])
+        elif prikaz in ('/vanoce on', '/vanoce off', '/vanoce auto'):
+            _nastav_vanoce(prikaz.split()[1])
         else:
             ui.notify(f'Neznámý příkaz: {prikaz}', type='negative')
     # Příkaz smaže z pole rovnou prohlížeč: „input" s prázdnou hodnotou zruší i čekající

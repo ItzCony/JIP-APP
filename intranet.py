@@ -39,6 +39,7 @@ import intranet_naklady_veletrh
 import intranet_server_status
 import intranet_halloween
 import intranet_mikulas
+import intranet_vanoce
 
 import time
 import asyncio
@@ -86,7 +87,7 @@ def cil_po_prihlaseni(client, aktivni_tab='prehled'):
 import os as _os
 from intranet_ui_utils import prepni_tab, zaregistruj_prepinac_tabu
 _STATIC_WHITELIST = [
-    'auto.svg', 'auto.png', 'auto_halloween.svg', 'auto_mikulas.svg',
+    'auto.svg', 'auto.png', 'auto_halloween.svg', 'auto_mikulas.svg', 'auto_vanoce.svg',
     'prizemi.svg', 'druhe_patro.svg', 'suteren.svg',
     'prizemi_podklad.png',
     'pozadi.jpg',
@@ -570,17 +571,18 @@ async def vykresli_kompletni_intranet(client: Client, aktivni_tab='prehled'):
         ''')
 
     # Jednou za načtení — CSS v hlavičce a dekorace přihlašovací stránky se musí shodnout,
-    # i když mezitím někdo přepne /halloween nebo /mikulas v audit konzoli.
-    # Kdyby byly zapnuté oba (ruční přepínače), vyhrává halloween.
+    # i když mezitím někdo přepne /halloween, /mikulas nebo /vanoce v audit konzoli.
+    # Kdyby jich bylo zapnutých víc (ruční přepínače), přednost má halloween, pak Mikuláš.
     halloween_vzhled = intranet_halloween.je_halloween()
     mikulas_vzhled = not halloween_vzhled and intranet_mikulas.je_mikulas()
+    vanoce_vzhled = not halloween_vzhled and not mikulas_vzhled and intranet_vanoce.je_vanoce()
     ui.add_head_html('''
         <style>
             /* Okamžité nastavení pozadí přes CSS ještě před spuštěním JS – eliminuje bílý záblesk */
             html, body { background-color: #f3f4f6; }
 
 ''' + _POZADI_CSS + _LOGIN_CSS + (intranet_halloween.CSS if halloween_vzhled else '') \
-    + (intranet_mikulas.CSS if mikulas_vzhled else '') + '''
+    + (intranet_mikulas.CSS if mikulas_vzhled else '') + (intranet_vanoce.CSS if vanoce_vzhled else '') + '''
             body.intranet-pozadi {
                 margin: 0 !important;
                 padding: 0 !important;
@@ -1017,6 +1019,8 @@ async def vykresli_kompletni_intranet(client: Client, aktivni_tab='prehled'):
             intranet_halloween.vykresli_dekorace()
         elif mikulas_vzhled:
             intranet_mikulas.vykresli_dekorace()
+        elif vanoce_vzhled:
+            intranet_vanoce.vykresli_dekorace()
         with ui.column().classes('w-full h-screen items-center justify-center m-0 py-8 px-4 overflow-y-auto'):
             try:
                 if app.storage.user.get('vykopnut_duplicita'):
@@ -1046,7 +1050,8 @@ async def vykresli_kompletni_intranet(client: Client, aktivni_tab='prehled'):
                 pass
 
             car_img = ui.image('/static/auto_halloween.svg' if halloween_vzhled
-                               else '/static/auto_mikulas.svg' if mikulas_vzhled else '/static/auto.svg') \
+                               else '/static/auto_mikulas.svg' if mikulas_vzhled
+                               else '/static/auto_vanoce.svg' if vanoce_vzhled else '/static/auto.svg') \
                 .classes('car-container w-64')
 
             # Předvyplnění e-mailu z „Zapamatovat si mě" (ukládá se JEN e-mail, nikdy heslo)
