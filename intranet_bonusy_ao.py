@@ -456,9 +456,10 @@ def _typ_bonusu(radek: dict) -> str:
 
 
 def _klic_typu(radek: dict) -> str:
-    """Klíč záložky — „ODD + Zápočet", „ODD + zápočet" i „ODD+ZÁPOČET" jsou jeden typ."""
+    """Klíč záložky — „ODD + Zápočet", „ODD + zápočet" i „ODD+ZÁPOČET" jsou jeden typ;
+    počítané bonusy dle BONUS_TYPY (např. „Reklama“ = „Konto R“) mají jednu záložku."""
     t = _typ_bonusu(radek)
-    return t if t == _BEZ_TYPU else _klic_hlavicky(t)
+    return t if t == _BEZ_TYPU else (_bonus_typ_klic(t) or _klic_hlavicky(t))
 
 
 _AUTOSIZE_FIT = (
@@ -1345,19 +1346,22 @@ def nacti_data_nahled(pobocka: str, obdobi: str | None = None,
 
 # ─── Výpočet bonusů (port logiky z App.java) ──────────────────────────────────
 
-# klíč, popisek, předpona typu bonusu v podkladu (normalizovaná: „fakturačně“ i
-# „fakturační“). Ostatní typy (zboží, odd + zápočet…) se nepočítají – jako v Javě.
+# klíč, popisek, začátek typu bonusu v podkladu jako regex (normalizovaný:
+# „fakturačně“ i „fakturační“; „Reklama“ je Konto R, \b vyřadí „Reklamace“).
+# Premium program: zákazníci s typem „Premium“, % a podmínky z podkladu jako u ostatních.
+# Ostatní typy (zboží, odd + zápočet…) se nepočítají – jako v Javě.
 BONUS_TYPY = [
-    ('fakturacni', 'Fakturační', 'fakturac'),
-    ('konto_o',    'Konto O',    'konto o'),
-    ('konto_r',    'Konto R',    'konto r'),
+    ('fakturacni', 'Fakturační', r'fakturac'),
+    ('konto_o',    'Konto O',    r'konto o'),
+    ('konto_r',    'Konto R',    r'konto r|reklama\b'),
+    ('premium',    'Premium',    r'premium'),
 ]
 
 
 def _bonus_typ_klic(hodnota) -> str | None:
     t = _norm(hodnota)
     for klic, _lbl, predpona in BONUS_TYPY:
-        if t.startswith(predpona):
+        if re.match(predpona, t):
             return klic
     return None
 
@@ -1783,6 +1787,16 @@ def spocitej_bonusy(pobocka: str, obdobi: str, rezim: str = 'mesic', pokrok=None
     soubory = {}
     for klic, _lbl, _n in BONUS_TYPY:
         cil = os.path.join(hotovo, _bonus_nazev(klic, popis))
+        if not pocty[klic]:
+            # typ bez řádků (např. pobočka nemá reklamu): žádný prázdný XLSX,
+            # a výstup z dřívějšího výpočtu by byl zastaralý
+            try:
+                os.remove(cil)
+            except FileNotFoundError:
+                pass
+            for list_ in wb[klic].worksheets:   # neuložený sešit uzavřít, jinak lxml šumí při GC
+                list_.close()
+            continue
         # přes dočasný soubor: souběžný výpočet ani stahování nevidí půlku XLSX
         fd, tmp = tempfile.mkstemp(dir=hotovo, suffix='.tmp')
         os.close(fd)
@@ -1944,7 +1958,7 @@ def _bonusy_sekce(pobocka: str, user_name: str) -> None:
                 ui.button('Spočítat', icon='calculate', on_click=_spocitej) \
                     .props('color=primary outline no-caps dense')
             else:
-                ui.label('Nejdřív zpracujte data v sekci Data.') \
+                ui.label('Nejdřív nahrajte data do databáze v sekci Data.') \
                     .classes('text-sm text-gray-400')
             ui.space()
             for klic, lbl, _n in BONUS_TYPY:
@@ -1965,13 +1979,18 @@ def _bonusy_sekce(pobocka: str, user_name: str) -> None:
                      'Zaškrtněte „Zobrazit data po výpočtu“.') \
                 .classes('text-sm text-gray-400')
             return
+        typy = [(k, lbl) for k, lbl, _n in BONUS_TYPY if vysledek['pocty'][k]]
+        if not typy:
+            ui.label('Pro zvolené období nevyšel žádný bonus.') \
+                .classes('text-sm text-gray-400')
+            return
         with ui.tabs().props(
             'align=left active-color=primary indicator-color=primary'
         ).classes('w-full border-b border-gray-200') as taby:
-            for klic, lbl, _n in BONUS_TYPY:
+            for klic, lbl in typy:
                 ui.tab(klic, label=f'{lbl} ({vysledek["pocty"][klic]})')
-        with ui.tab_panels(taby, value=BONUS_TYPY[0][0]).classes('w-full pt-2'):
-            for klic, _lbl, _n in BONUS_TYPY:
+        with ui.tab_panels(taby, value=typy[0][0]).classes('w-full pt-2'):
+            for klic, _lbl in typy:
                 with ui.tab_panel(klic).classes('p-0'):
                     ui.aggrid({
                         'columnDefs': _bonus_col_defs(),
@@ -2078,13 +2097,30 @@ def _data_sekce(pobocka: str, user_name: str) -> None:
         obdobi_sel = None
         app.storage.user[obdobi_klic] = None
     radky, celkem = nacti_data_nahled(pobocka, obdobi_sel) if obdobi_sel else ([], 0)
+    hotove = _soubory_dat(hotovo)
+    obdobi_hotovych = {n: _obdobi_z_nazvu(os.path.basename(n)) for n in hotove}
+    # zpracované soubory, jejichž období v DB chybí (bez období v názvu nejde ověřit)
+    mimo_db = {n for n, o in obdobi_hotovych.items() if o and o not in obdobi_klice}
+
+    def _po_importu():
+        _BONUS_CACHE.pop(pobocka, None)     # výsledek ze starých dat už neplatí
+        _data_sekce.refresh()       # náhled zůstává prázdný, dokud si ho uživatel nezvolí
+        _bonusy_sekce.refresh()     # jinak Bonusy drží seznam období z otevření stránky
 
     async def _zpracuj(nazev: str, nahrat: bool = False):
         try:
             if await _spust_import(pobocka, user_name, nazev, nahrat):
-                _data_sekce.refresh()   # náhled zůstává prázdný, dokud si ho uživatel nezvolí
+                _po_importu()
         except ChybiKontakty as exc:
             ui.notify(str(exc), type='warning', timeout=8000)
+
+    async def _nahraj_chybejici():
+        nahrano = 0
+        for nazev in sorted(mimo_db):   # vadný soubor (chybu hlásí _spust_import) přeskočí
+            if await _spust_import(pobocka, user_name, nazev, nahrat=True):
+                nahrano += 1
+        if nahrano:
+            _po_importu()
 
     async def _zmen_obdobi(e):
         app.storage.user[obdobi_klic] = e.value
@@ -2117,7 +2153,7 @@ def _data_sekce(pobocka: str, user_name: str) -> None:
             user_name, 'Bonusy AO',
             f'{pobocka}: smazáno období {obdobi_sel} ({pocet} řádků)')
         app.storage.user.pop(obdobi_klic, None)
-        _data_sekce.refresh()
+        _po_importu()
 
     with ui.dialog() as dlg_smaz, ui.card().classes('w-[420px]'):
         ui.label('Smazat období').classes('text-lg font-bold')
@@ -2160,18 +2196,26 @@ def _data_sekce(pobocka: str, user_name: str) -> None:
             # 2) hotové – Zpracovano/Data/<rok>; stažení přes pravé tlačítko myši
             with ui.row().classes('w-full items-center gap-3 no-wrap'):
                 _popis_radku('Zpracováno', 'task_alt')
-                hotove = _soubory_dat(hotovo)
                 if not hotove:
                     ui.label('Zatím nic zpracovaného.').classes('text-sm text-gray-400')
                 else:
                     with ui.row().classes('items-center gap-2'):
                         for nazev in hotove:
+                            mimo = nazev in mimo_db
+                            barva = 'amber' if mimo else 'green'
                             with ui.element('div').classes(
-                                    'flex items-center gap-1 px-2 py-1 rounded-md border '
-                                    'border-green-200 bg-green-50 hover:bg-green-100 '
-                                    'text-sm text-green-900 select-none cursor-context-menu'):
-                                ui.icon('description', size='16px', color='green-7')
+                                    f'flex items-center gap-1 px-2 py-1 rounded-md border '
+                                    f'border-{barva}-200 bg-{barva}-50 hover:bg-{barva}-100 '
+                                    f'text-sm text-{barva}-900 select-none cursor-context-menu'):
+                                ui.icon('cloud_off' if mimo else 'description',
+                                        size='16px', color=f'{barva}-7')
                                 ui.label(_kratky_nazev(os.path.basename(nazev)))
+                                if mimo:
+                                    ui.tooltip('Není v databázi – pravým tlačítkem '
+                                               '„Nahrát do databáze“')
+                                elif obdobi_hotovych[nazev]:
+                                    ui.tooltip('Období je v databázi – po úpravě souboru '
+                                               'ho nahrajte znovu pravým tlačítkem')
                                 with ui.context_menu():
                                     with ui.menu_item(
                                             on_click=lambda _e, n=nazev: ui.download.file(
@@ -2184,6 +2228,11 @@ def _data_sekce(pobocka: str, user_name: str) -> None:
                                         with ui.item_section().props('avatar'):
                                             ui.icon('upload')
                                         ui.item_section('Nahrát do databáze')
+                if mimo_db:
+                    ui.space()
+                    ui.button(f'Nahrát do databáze ({len(mimo_db)})', icon='upload',
+                              on_click=_nahraj_chybejici) \
+                        .props('color=amber-9 outline no-caps dense')
 
             # 3) data v databázi – volba období pro náhled / mazání
             with ui.row().classes('w-full items-center gap-3 no-wrap'):
@@ -2342,6 +2391,12 @@ if __name__ == '__main__':      # rychlá kontrola převodů, oken a zapisovače
     globals()['nacti_radky'] = lambda _p: [{'typ_bonusu': 'konto o', 'interval': 'kvartalni'}]
     assert _okno_pro_vypocet('X', '2026-02', 'podklad') == ('2026-02-podklad', ['2026-02'])
     assert _okno_pro_vypocet('X', '2026-03', 'podklad')[1] == ['2026-01', '2026-02', '2026-03']
+    assert _bonus_typ_klic('Reklama') == _bonus_typ_klic('Konto R') == 'konto_r'
+    assert _bonus_typ_klic('Reklamace') is None and _bonus_typ_klic('Reklama 2026') == 'konto_r'
+    assert _bonus_typ_klic('Konto O') == 'konto_o' and _bonus_typ_klic('zboží') is None
+    assert _bonus_typ_klic('PREMIUM') == _bonus_typ_klic('Premium program') == 'premium'
+    assert _klic_typu({'typ_bonusu': 'Reklama'}) == _klic_typu({'typ_bonusu': 'konto R'})
+    assert _klic_typu({'typ_bonusu': 'ODD + Zápočet'}) == _klic_typu({'typ_bonusu': 'odd+zápočet'})
     assert _xlsx_sloupce(28)[-3:] == ['Z', 'AA', 'AB']
     with tempfile.TemporaryDirectory() as slozka:
         cesta = os.path.join(slozka, 'test.xlsx')
