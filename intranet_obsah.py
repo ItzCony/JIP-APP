@@ -1,5 +1,6 @@
 from nicegui import ui, app
 import intranet_data
+import intranet_dodavatel
 import intranet_emaily
 import intranet_notifikace
 import intranet_prava
@@ -859,6 +860,9 @@ def vykresli_prehled(user_id, user_name, vsechna_prava):
         _d('monitor', ma_pristup_monitor, '📈', 'Monitor', '#0ea5e9', _akce('monitor', 'monitor_typ')),
         _d('zalistovaci', ma_pristup_zalistovaci, '🗳️', 'Zalistovací komise', '#8b5cf6',
            _akce('zalistovaci')),
+        _d('dodavatel', intranet_dodavatel.ma_pristup(vsechna_prava)
+           and nastaveni.get('dodavatel_zapnuty', True), '🏢', 'Nový dodavatel', '#0f766e',
+           _akce('dodavatel', f'dodavatel_sekce_{user_id}')),
         _d('spolvecer', ma_pristup_spolvecer, '🎉', 'Spol. večer 2026', '#d946ef',
            _akce('spolvecer', f'spolvecer_sel_{user_id}')),
         _d('vizitky', ma_pristup_vizitky, '🪪', 'Vizitky a podpisy', '#0ea5e9', _akce('vizitky')),

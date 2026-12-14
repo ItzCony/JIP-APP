@@ -33,6 +33,7 @@ import intranet_ucetarna
 import intranet_gastrokurzy
 import intranet_monitory
 import intranet_zalistovaci
+import intranet_dodavatel
 import intranet_manualy
 import intranet_datuloziste
 import intranet_naklady_veletrh
@@ -740,6 +741,7 @@ async def vykresli_kompletni_intranet(client: Client, aktivni_tab='prehled'):
         'naklady_veletrh': 'naklady_veletrh_zapnuty',
         'monitor':       'monitor_zapnuty',
         'zalistovaci':   'zalistovaci_zapnuty',
+        'dodavatel':     'dodavatel_zapnuty',
 
     }
 
@@ -908,6 +910,9 @@ async def vykresli_kompletni_intranet(client: Client, aktivni_tab='prehled'):
     _ma_zalistovaci = ma_vse or intranet_prava.ma_pristup_zalistovaci(vsechna_prava)
     if _ma_zalistovaci and nastaveni.get('zalistovaci_zapnuty', True):
         dostupne_taby.append('zalistovaci')
+
+    if intranet_dodavatel.ma_pristup(vsechna_prava) and nastaveni.get('dodavatel_zapnuty', True):
+        dostupne_taby.append('dodavatel')
 
     # Manuály: čtenář i správce, jinak je dlaždice zbytečná.
     _ma_manualy = ma_vse or any(p.startswith('manualy_') for p in vsechna_prava)
@@ -1645,6 +1650,8 @@ async def vykresli_kompletni_intranet(client: Client, aktivni_tab='prehled'):
                         tab_monitor = ui.tab('monitor', label='📈  Monitor').classes('justify-start text-lg text-gray-800')
                     if 'zalistovaci' in dostupne_taby:
                         tab_zalistovaci = ui.tab('zalistovaci', label='🗳️  Zalistovací komise').classes('justify-start text-lg text-gray-800')
+                    if 'dodavatel' in dostupne_taby:
+                        ui.tab('dodavatel', label='🏢  Nový dodavatel').classes('justify-start text-lg text-gray-800')
                     if 'spolvecer' in dostupne_taby:
                         tab_spolvecer = ui.tab('spolvecer', label='🎉  Společenský večer').classes('justify-start text-lg text-gray-800')
                     if 'vizitky' in dostupne_taby:
@@ -1742,6 +1749,7 @@ async def vykresli_kompletni_intranet(client: Client, aktivni_tab='prehled'):
                     intranet_sankce._zaregistruj_mazani_radku(user_name, vsechna_prava)
                 if 'monitor'    in dostupne_taby: _RENDER_FNS['monitor']    = lambda: intranet_monitory.vykresli_monitor(user_id, user_name, vsechna_prava)
                 if 'zalistovaci' in dostupne_taby: _RENDER_FNS['zalistovaci'] = lambda: intranet_zalistovaci.vykresli_zalistovaci(user_id, user_name, vsechna_prava)
+                if 'dodavatel'  in dostupne_taby: _RENDER_FNS['dodavatel']  = lambda: intranet_dodavatel.vykresli(user_id, user_name, vsechna_prava)
                 if 'manualy'    in dostupne_taby: _RENDER_FNS['manualy']    = lambda: intranet_manualy.vykresli_manualy(user_id, user_name, vsechna_prava)
                 if 'spolvecer'  in dostupne_taby: _RENDER_FNS['spolvecer']  = lambda: intranet_spolvecer.vykresli(user_id, user_name, vsechna_prava)
                 if 'vizitky'    in dostupne_taby: _RENDER_FNS['vizitky']    = lambda: intranet_vizitky.vykresli_vizitky(user_id, user_name, user_email, vsechna_prava)

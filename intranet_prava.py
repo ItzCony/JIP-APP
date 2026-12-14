@@ -257,6 +257,12 @@ ZAKLADNI_PRAVA = {
     'schuzky_vedouci': {'kategorie': 'Modul Formuláře ASM', 'nazev': 'Vedoucí schůzky',  'popis': 'Dostane každou žádost o schůzku a odklikne, zda se účastní. První ANO schůzku potvrdí, NE od všech ji zamítne. V kalendáři vidí jména žadatelů. Vypisuje a uzavírá termíny.', 'ikona': 'how_to_reg'},
     'schuzky_spravce': {'kategorie': 'Modul Formuláře ASM', 'nazev': 'Správce schůzek',  'popis': 'Vidí a může vše, včetně vypisování a uzavírání termínů pro hlášení individuálních schůzek.', 'ikona': 'local_police'},
 
+    # Nový dodavatel — klíče musí sedět s PRAVO_* v intranet_dodavatel.py.
+    'dodavatel_nakupci':  {'kategorie': 'Modul Nový dodavatel', 'nazev': 'Nákupčí',  'popis': 'Vyplňuje smlouvy a formuláře k založení dodavatele a odesílá je ke schválení. Vidí jen své případy.', 'ikona': 'edit_note'},
+    'dodavatel_ctenar':   {'kategorie': 'Modul Nový dodavatel', 'nazev': 'Čtenář',   'popis': 'Vidí všechny případy včetně knihovny, nic nezadává.', 'ikona': 'visibility'},
+    'dodavatel_spravce':  {'kategorie': 'Modul Nový dodavatel', 'nazev': 'Správce',  'popis': 'Vidí a může vše: opravuje, vrací k opravě a schvaluje smlouvy. Chodí mu e-mail o každé smlouvě ke schválení.', 'ikona': 'local_police'},
+    'dodavatel_prijemce': {'kategorie': 'Modul Nový dodavatel', 'nazev': 'Příjemce – nastavení dodavatele', 'popis': 'Dostává e-mailem schválené podklady k nastavení dodavatele. Samo o sobě přístup do modulu nedává.', 'ikona': 'mark_email_read'},
+
 }
 
 # Leták – WebPortál (Cenopřípad): vlastní sada práv, zcela vyňatá z ostatních práv modulu.
@@ -439,6 +445,7 @@ _MODUL_KATEGORIE = {
     'Modul NOS':                 'nos_zapnuty',
     'Modul ASM Plantour':        'plantour_zapnuty',
     'Modul Analytické oddělení': 'analyticke_zapnuty',
+    'Modul Nový dodavatel':      'dodavatel_zapnuty',
 }
 # Značky mají v jedné kategorii dva moduly (podskupiny).
 _MODUL_PODSKUPINA = {
