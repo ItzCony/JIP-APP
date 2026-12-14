@@ -2166,11 +2166,18 @@ async def vykresli_monitor(user_id, user_name: str, vsechna_prava):
                 .classes('text-lg text-gray-400')
         return
 
-    with ui.row().classes('w-full items-center gap-3 mb-6'):
+    with ui.row().classes('w-full items-center gap-3 mb-1'):
         ui.icon('monitor_heart', size='2.2rem').classes('text-sky-600')
         ui.label('Monitor').classes('text-3xl font-extrabold text-gray-800')
         ui.label('Sledování cen konkurence – zápis vyjádření a export') \
             .classes('text-sm text-gray-500')
+
+    # Plné znění termínů všech monitorů pod nadpisem (stejně jako v detailu).
+    with ui.column().classes('w-full gap-1 mb-6'):
+        for t in typy:
+            if MONITORY[t].get('pravidla'):
+                ui.label(f"{MONITORY[t]['nazev']}: {MONITORY[t]['pravidla']}") \
+                    .classes('w-full text-sm text-gray-500 leading-relaxed')
 
     def _otevri(t):
         async def _fn():
