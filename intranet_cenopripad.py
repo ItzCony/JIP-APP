@@ -1442,8 +1442,9 @@ def _nacti_master_pro_kody(kody):
         conn.close()
 
 
-def vyhodnot_pripad_z_db(typ, radky):
-    """Posbírá kódy řádků, načte k nim master z DB a vyhodnotí přes engine."""
+def vyhodnot_pripad_z_db(typ, radky, **kw):
+    """Posbírá kódy řádků, načte k nim master z DB a vyhodnotí přes engine
+    (`kw` → evaluátor, např. `prah` u porovnani)."""
     kody = set()
     for r in radky:
         nk = cp.normalizuj_kod(r.get("kod") or r.get("kod_produktu"))
@@ -1451,7 +1452,7 @@ def vyhodnot_pripad_z_db(typ, radky):
             kody.add(nk)
             kody.add(nk.zfill(8))
     master = _nacti_master_pro_kody(kody)
-    vys = cp.vyhodnot_pripad(typ, radky, master)
+    vys = cp.vyhodnot_pripad(typ, radky, master, **kw)
     # doplň název karty + sortiment popis z masteru (pro zobrazení a export)
     for radek, rr in zip(radky, vys["radky"]):
         nk = cp.normalizuj_kod(radek.get("kod") or radek.get("kod_produktu"))
@@ -7780,6 +7781,11 @@ def _oprava_bez_pcstd(p):
     return "cenopripad_oprava_bez_pcstd" in p
 
 
+def _oprava_prah(p):
+    """Hranice % marže netto pro Kontrolu žádosti — podle práv ZADAVATELE (ne čtenáře).
+    Mimořádné právo `cenopripad_oprava_marze0` → Chyba až pod 0 %, jinak běžná 3 %."""
+    return 0.0 if "cenopripad_oprava_marze0" in p else cp.PRAH_POROVNANI
+
 
 def _oprava_pristup(p):
     """Smí do dlaždice „Oprava cen"."""
@@ -7902,24 +7908,30 @@ def _oprava_parse(raw_bytes, filename, bez_pc_std=False):
 
 
 # ── Kontrola ────────────────────────────────────────────────────────────────
-def _oprava_kontrola(radky):
+def _oprava_kontrola(radky, prah):
     """Kontrola „Požadované PC bez DPH" — úplně stejná jako sloupec Stav u ind. cen
     (`cp.vyhodnot_porovnani`, požadovaná PC = „PC bez DPH", bez bonusu a kompenzace):
-    netto = nejvýh. NC × (1 − OP), % marže netto < 3 % → Chyba; kód mimo master → Chyba.
+    netto = nejvýh. NC × (1 − OP), % marže netto < `prah` → Chyba; kód mimo master → Chyba.
+    `prah` = `_oprava_prah(práva zadavatele)`.
     Doplní řádkům `kontrola` + `kontrola_duvod`, vrací počet chybných řádků."""
     vys = vyhodnot_pripad_z_db("porovnani", [
-        {"kod_produktu": r.get("kod"), "pc_bez_dph": r.get("pc_pozad")} for r in radky])
+        {"kod_produktu": r.get("kod"), "pc_bez_dph": r.get("pc_pozad")} for r in radky],
+        prah=prah)
     for r, v in zip(radky, vys["radky"]):
         r["kontrola"] = v.get("verdikt")
         r["kontrola_duvod"] = v.get("duvod") or ""
     return vys["chyby"]
 
 
-def _oprava_dopln_kontrolu(pid):
+def _oprava_dopln_kontrolu(pid, zadavatel_id):
     """Dopočítá Kontrolu žádosti podané před jejím zavedením (kontrola_chyb IS NULL).
-    Vrací počet chyb, nebo None, když se zápis nepovedl."""
+    Práh podle práv zadavatele (žádost otevírá i Office). Vrací počet chyb,
+    nebo None, když se práva nebo zápis nepovedly (dopočet se zkusí příště)."""
+    prava_zad = intranet_data.prava_pro_kontrolu(zadavatel_id)
+    if prava_zad is None:   # výpadek DB — neuložit omylem výsledek s hranicí 3 %
+        return None
     radky = _oprava_nacti_radky(pid)
-    chyby = _oprava_kontrola(radky)
+    chyby = _oprava_kontrola(radky, _oprava_prah(prava_zad[0]))
     conn = intranet_data.get_db_connection()
     if not conn:
         return None
@@ -7956,9 +7968,9 @@ def _oprava_zapis_radky(cur, pid, radky):
           _str(r.get("kontrola_duvod"), 255)) for r in radky])
 
 
-def _oprava_uloz(nazev, duvod, radky, raw, soubor_nazev, user_id, user_name):
+def _oprava_uloz(nazev, duvod, radky, raw, soubor_nazev, user_id, user_name, prah):
     """Nová žádost. Vrací (id, cislo) nebo (None, chyba)."""
-    chyby = _oprava_kontrola(radky)   # před otevřením spojení (master má vlastní)
+    chyby = _oprava_kontrola(radky, prah)   # před otevřením spojení (master má vlastní)
     conn = intranet_data.get_db_connection()
     if not conn:
         return None, "Není připojení k databázi."
@@ -7990,10 +8002,10 @@ def _oprava_uloz(nazev, duvod, radky, raw, soubor_nazev, user_id, user_name):
         conn.close()
 
 
-def _oprava_prepis(pid, duvod, radky, raw, soubor_nazev):
+def _oprava_prepis(pid, duvod, radky, raw, soubor_nazev, prah):
     """Oprava existující žádosti žadatelem (stav „vráceno k opravě").
     Soubor je nepovinný — beze změny se zachová ten původní."""
-    chyby = _oprava_kontrola(radky) if radky is not None else None
+    chyby = _oprava_kontrola(radky, prah) if radky is not None else None
     conn = intranet_data.get_db_connection()
     if not conn:
         return False, "Není připojení k databázi."
@@ -8256,7 +8268,7 @@ def _oprava_sekce_nova(user_id, user_name, prava):
                 return
             pid, cislo = await asyncio.to_thread(
                 _oprava_uloz, nazev_zadosti or _bez_pripony(name), duvod,
-                radky, raw, name, user_id, user_name)
+                radky, raw, name, user_id, user_name, _oprava_prah(prava))
             if not pid:
                 ui.notify(f"Uložení selhalo: {cislo}", type="negative")
                 return
@@ -8329,7 +8341,7 @@ def _oprava_sekce_seznam(user_id, prava):
     # Žádosti podané před zavedením Kontroly se dopočítají jednorázově (pak už z DB).
     for p in zadosti:
         if p.get("kontrola_chyb") is None:
-            p["kontrola_chyb"] = _oprava_dopln_kontrolu(p["id"])
+            p["kontrola_chyb"] = _oprava_dopln_kontrolu(p["id"], p["zadavatel_id"])
     # Filtr (viz `_filtruj`) a stránka v `app.storage.client`: přežijí `_refresh()` po akci.
     flt = app.storage.client.setdefault("_cenopripad_flt_oprava", {
         "nazev": "", "zadavatel": "", "stav": "", "od": "", "do": ""})
@@ -8470,7 +8482,7 @@ def _oprava_detail(pid, user_id, user_name, prava):
     je_vlastnik = p.get("zadavatel_id") == user_id
     stav = p.get("stav")
     if p.get("kontrola_chyb") is None:   # starší žádost bez Kontroly → dopočet
-        p["kontrola_chyb"] = _oprava_dopln_kontrolu(pid)
+        p["kontrola_chyb"] = _oprava_dopln_kontrolu(pid, p.get("zadavatel_id"))
     radky = _oprava_nacti_radky(pid)
 
     # ── Hlavička ────────────────────────────────────────────────────────────
@@ -8654,7 +8666,8 @@ def _oprava_workflow(p, pid, stav, je_vlastnik, je_office, je_spravce, user_name
                             ui.notify("Vyplňte důvod opravy.", type="warning")
                             return
                         ok, err = _oprava_prepis(pid, duvod, drzeny["radky"],
-                                                 drzeny["raw"], drzeny["name"])
+                                                 drzeny["raw"], drzeny["name"],
+                                                 _oprava_prah(prava))  # je_vlastnik → práva zadavatele
                         if not ok:
                             ui.notify(f"Uložení opravy selhalo: {err}", type="negative")
                             return

@@ -180,10 +180,11 @@ def _doplnit_kontrolu(out, radek):
                              f"odchylka {odchylka*100:.2f} %, limit 0,5 %)")
 
 
-def vyhodnot_porovnani(radek, master):
+def vyhodnot_porovnani(radek, master, prah=PRAH_POROVNANI):
     """porovnani: VC=PC×(1−bonus); nejvýh.NC=min nenul.{NC,NC2,NC5(+NC3 když ID~'A')}−komp;
     netto=nejvýh.NC×(1−OP); % marže netto=(VC−netto)/VC (kladné) jinak /netto.
-    Špatně když < 3 % (dle podm. formátování souboru „Hodnota buňky < 0,03"). (Bez výjimky hvězdičkou.)
+    Špatně když < `prah` — výchozí 3 % (dle podm. formátování souboru „Hodnota buňky < 0,03");
+    jiný práh posílá jen Oprava cen (mimořádné právo zadavatele). (Bez výjimky hvězdičkou.)
     Navíc samostatná „Kontrola" (výchozí×(1+přirážka)≈PC) — mimo verdikt, viz _doplnit_kontrolu."""
     out = {"op": None, "vc": None, "netto": None, "nej_nc": None, "sleva_nej_nc": None,
            "marze_netto": None, "verdikt": CHYBA, "duvod": "",
@@ -221,8 +222,8 @@ def vyhodnot_porovnani(radek, master):
     marze = rozdil / delitel
     out["marze_netto"] = marze
     # Dle podm. formátování v souboru („Hodnota buňky < 0,03") — ostře menší než 3 %.
-    if marze < PRAH_POROVNANI:
-        out["verdikt"], out["duvod"] = CHYBA, f"% marže netto {marze*100:.2f} % < 3 %"
+    if marze < prah:
+        out["verdikt"], out["duvod"] = CHYBA, f"% marže netto {marze*100:.2f} % < {prah*100:.0f} %"
     else:
         out["verdikt"], out["duvod"] = OK, f"% marže netto {marze*100:.2f} %"
     return out
@@ -433,18 +434,18 @@ EVALUATORY = {
 }
 
 
-def vyhodnot_radek(typ, radek, master):
-    return EVALUATORY[typ](radek, master)
+def vyhodnot_radek(typ, radek, master, **kw):
+    return EVALUATORY[typ](radek, master, **kw)
 
 
-def vyhodnot_pripad(typ, radky, master):
+def vyhodnot_pripad(typ, radky, master, **kw):
     """Vyhodnotí celý případ. Případ je OK, jen když žádný řádek není CHYBA.
     Každý řádek je odolný vůči výjimce — selhání jednoho řádku ho označí jako CHYBA,
-    ale nezhodí celý případ."""
+    ale nezhodí celý případ. `kw` jde do evaluátoru (např. `prah` u porovnani)."""
     vys = []
     for r in radky:
         try:
-            vys.append(vyhodnot_radek(typ, r, master))
+            vys.append(vyhodnot_radek(typ, r, master, **kw))
         except Exception as e:
             vys.append({"verdikt": CHYBA, "duvod": f"Interní chyba řádku: {e}", "op": None})
     chyby = sum(1 for v in vys if v["verdikt"] == CHYBA)
