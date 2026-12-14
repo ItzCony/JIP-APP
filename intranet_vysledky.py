@@ -2216,6 +2216,12 @@ _PREHLED_ZOOM_CSS = (
     ".prehled-tabs .q-tab__label{font-size:1rem!important;}"
 )
 
+# Neaktivní záložky v celém modulu ztlumené (šedý text, černobílé emoji ikony).
+_VYSLEDKY_TABS_CSS = (
+    ".vysledky-tabs .q-tab--inactive{color:#6b7280;}"
+    ".vysledky-tabs .q-tab--inactive .q-tab__label{filter:grayscale(1);}"
+)
+
 _PREHLED_FMT_NUM2 = (
     "function(p){"
     "if(p.value===null||p.value===undefined||p.value==='')return '—';"
@@ -3128,7 +3134,7 @@ def _vykresli_prehled(user_id: int, user_name: str, pristupne_pobocky: list[str]
 
     with ui.tabs().props(
         'align=left active-color=primary indicator-color=primary'
-    ).classes('w-full border-b border-gray-200 prehled-tabs') as tabs_prehled:
+    ).classes('w-full border-b border-gray-200 prehled-tabs vysledky-tabs') as tabs_prehled:
         ui.tab('grafy',       label='📊 Grafické zobrazení')
         ui.tab('souhrn',      label='📋 Souhrnné zobrazení')
         ui.tab('mezisoucty',  label='📊 Mezisoučty zobrazení')
@@ -4078,6 +4084,9 @@ def _vykresli_prehled(user_id: int, user_name: str, pristupne_pobocky: list[str]
 
                 if je_ao:
                     _ao_default_ovladani()
+            ui.label('Celkový náklad je ponížen o náklady na subdodavatele, sankce a mzdy. '
+                     'Ty jsou uvedeny v jiných sloupcích: Mzdy, Sankce.') \
+                .classes('text-sm text-gray-600 -mt-1 mb-2')
             _ao_grid()
 
         # ── 6) Podrobné náklady (souhrn účetní osnovy přes pobočky) ──────────
@@ -4239,6 +4248,9 @@ def _vykresli_prehled(user_id: int, user_name: str, pristupne_pobocky: list[str]
                 w_pn_p.on_value_change(_zm_pn_p)
 
                 _pn_stav()   # výchozí stav (display-value + barva fajfky)
+            ui.label('Bez odpočtů – Celkový náklad na pobočku podle souboru „Střediska" '
+                     '(podklad z účetního oddělení).') \
+                .classes('text-sm text-gray-600 -mt-1 mb-2')
             _podrobne_grid()
 
 
@@ -4320,7 +4332,7 @@ def _vykresli_ostatni_provozy(user_id: int, user_name: str, je_ao: bool, je_ucet
         inicializuj_osnovu(data_key, minuly_rok)
 
     with ui.tabs().props('align=left active-color=primary indicator-color=primary') \
-            .classes('w-full border-b border-gray-200') as tabs_op:
+            .classes('w-full border-b border-gray-200 vysledky-tabs') as tabs_op:
         for nazev, _ in OSTATNI_PROVOZY:
             ui.tab(nazev, label=f'🏪 {nazev.upper()}')
 
@@ -4336,6 +4348,7 @@ def _vykresli_ostatni_provozy(user_id: int, user_name: str, je_ao: bool, je_ucet
 @refreshable_na_klienta
 def vykresli_vysledky(user_id: int, user_name: str, vsechna_prava: list):
     inicializace_vysledky_db()
+    ui.add_css(_VYSLEDKY_TABS_CSS)
 
     ma_vse         = 'vse' in vsechna_prava
     je_ao          = ma_vse or 'vysledky_ao'           in vsechna_prava
@@ -5077,7 +5090,7 @@ def _vykresli_detail_pobocky(pobocka: str, user_id: int, user_name: str, je_ao: 
     if len(povolene) == 1:
         _tab_defs[povolene[0]][1]()
     else:
-        with ui.tabs().props('align=left active-color=primary indicator-color=primary').classes('w-full border-b border-gray-200') as tabs_pobocka:
+        with ui.tabs().props('align=left active-color=primary indicator-color=primary').classes('w-full border-b border-gray-200 vysledky-tabs') as tabs_pobocka:
             for key in povolene:
                 ui.tab(key, label=_tab_defs[key][0])
 
@@ -5334,7 +5347,7 @@ def _vykresli_podrobne_naklady(
         ui.add_css('.naklady-tabs .q-tab__label{white-space:pre-line;text-align:center;line-height:1.3;}')
 
         with ui.tabs().props('align=left active-color=teal indicator-color=teal') \
-                .classes('w-full naklady-tabs') as tabs_naklady:
+                .classes('w-full naklady-tabs vysledky-tabs') as tabs_naklady:
             for i, (nazev, _) in enumerate(vsechny):
                 t = 'akt' if i == 0 else f'akt_{i}'
                 ui.tab(t, label=f'📅 {aktualni_rok} – Aktuální rok\n{nazev}')
@@ -5368,7 +5381,7 @@ def _vykresli_podrobne_naklady(
         def _tbl_akt():
             _tabulka_aktualni(pobocka, aktualni_rok, user_id, user_name, je_ucetni, _refresh_cb=_tbl_akt.refresh)
 
-        with ui.tabs().props('align=left active-color=teal indicator-color=teal').classes('w-full') as tabs_naklady:
+        with ui.tabs().props('align=left active-color=teal indicator-color=teal').classes('w-full vysledky-tabs') as tabs_naklady:
             ui.tab('akt', label=f'📅 {aktualni_rok} – Aktuální rok')
             ui.tab('min', label=f'📝 {minuly_rok} – Minulý rok')
             ui.tab('por', label='⚖️ Porovnání')
