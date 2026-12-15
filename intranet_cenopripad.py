@@ -25,7 +25,7 @@ import os
 import re
 from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
 
-from nicegui import ui, app, context, run
+from nicegui import ui, app, background_tasks, context, run
 
 import intranet_data
 import intranet_emaily
@@ -1049,6 +1049,10 @@ def inicializace_cenopripad_db():
                                ("cenopripad_radky", "wp_vyjadreni", "TEXT"),
                                ("cenopripad_radky", "wp_vyjadril", "VARCHAR(255)"),
                                ("cenopripad_radky", "wp_vyjadreno", "DATETIME"),
+                               # Info NC3-ANC k vyjádření: vyjádření nákupčího k řádku finální sestavy
+                               ("letaky_radky", "vyjadreni", "TEXT"),
+                               ("letaky_radky", "vyjadril", "VARCHAR(255)"),
+                               ("letaky_radky", "vyjadreno", "DATETIME"),
                                # Oprava cen: Kontrola požadované PC (jako Stav u ind. cen)
                                ("oprava_pripady", "kontrola_chyb", "INT"),
                                ("oprava_radky", "kontrola", "VARCHAR(10)"),
@@ -2625,13 +2629,15 @@ def _app_url(dotaz=""):
         return ""
 
 
-def _posli_emaily_sync(prijemci, predmet, text, odkaz=None):
+def _posli_emaily_sync(prijemci, predmet, text, odkaz=None, prilohy=None):
+    """`prilohy` = [(název souboru, bajty)] — stejné všem z `prijemci`."""
     odkaz = odkaz or _app_url()
     if odkaz:
         text = f"{text}\n\nOtevřít v portálu: {odkaz}"
+    extra = {"prilohy": prilohy} if prilohy else {}
     for p in prijemci:
         try:
-            intranet_emaily.odesli_upozorneni_email(p, predmet, text)
+            intranet_emaily.odesli_upozorneni_email(p, predmet, text, **extra)
         except Exception as e:
             print(f"[cenopripad] e-mail {p}: {e}")
 
@@ -5562,6 +5568,93 @@ def _letaky_bunka_styl(kanal, hlavicka, hodnota, druh="kontrolni"):
     return None
 
 
+# Číselné sloupce (ceny/množství) → zarovnat vpravo pro čitelnost.
+_LETAKY_NUM_KEYS = {"Aktuální NC", "Aktuální NC3", "Akční NC", "Akční NCK", "Akční PC", "Balení",
+                    # finále (krátké názvy)
+                    "Bal", "NC", "NC2", "NC3", "NC5", "NC4", "NC3-ANC", "ANC", "sleva NC",
+                    "PC-akce", "Přir.%", "Akce s DPH", "KOEF", "KOEF."}
+# Sloupce zobrazené zaokrouhleně na 2 desetinná místa (zdroj je vzorec → 8.1818…).
+_LETAKY_DVE_MISTA_KEYS = {"Akční PC", "PC-akce"}
+# Dlouhé textové sloupce → omezit šířku, plný text v tooltipu.
+_LETAKY_WIDE_KEYS = {"Název", "Dodavatel popis", "Dodavatel"}
+
+
+def _letaky_bunka_hodnota(klic, v):
+    """Hodnota buňky ze sjetiny pro AG Grid. None/NaN → prázdné; celá čísla bez „.0"
+    (jinak AG zobrazí „Invalid Number"); sloupce _LETAKY_DVE_MISTA_KEYS zaokrouhlené
+    na 2 místa jako Excel (nejdřív setřást float šum 3.1249999999999996 → 3.125, pak
+    half-up → 3.13) a zůstávají číslem, aby fungovalo řazení."""
+    if klic in _LETAKY_DVE_MISTA_KEYS:
+        if isinstance(v, str):
+            try:
+                v = float(v.strip().replace(",", "."))
+            except ValueError:
+                return v
+        if isinstance(v, (int, float)) and not isinstance(v, bool) \
+                and v == v and abs(v) != float("inf"):
+            return float(Decimal(repr(round(float(v), 9)))
+                         .quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    if v is None:
+        return ""
+    if isinstance(v, float):
+        if v != v:            # NaN
+            return ""
+        if v.is_integer():
+            return str(int(v))
+    return v
+
+
+def _letaky_coldef_typ(klic, field):
+    """Část coldefu AG Gridu podle typu sloupce ze sjetiny (zarovnání, 2 místa, šířka)."""
+    cd = {}
+    if klic in _LETAKY_NUM_KEYS:
+        cd["type"] = "rightAligned"
+    if klic in _LETAKY_DVE_MISTA_KEYS:
+        # vždy 2 desetinná místa + číslice stejné šířky → desetinné čárky pod sebou
+        cd[":valueFormatter"] = ("(p) => typeof p.value === 'number' "
+                                 "? p.value.toFixed(2) : p.value")
+        cd["cellClass"] = "tabular-nums"
+    if klic in _LETAKY_WIDE_KEYS:
+        cd["maxWidth"] = 320
+        cd["tooltipField"] = field
+    return cd
+
+
+# Dopočítané sloupce sestavy (pořadí v tabulce i exportu).
+_LETAKY_SLOUPCE = ["nc3_anc", "nc_anc", "rozdil_korekce", "akcni_prirazka"]
+
+# cellStyle pro K2 (červené pozadí při chybě) a pro počítané sloupce (dle _bg/_fg).
+_LETAKY_CS_K2 = ("(p) => p.data && p.data._k2bad ? "
+                 "{backgroundColor:'#fee2e2',color:'#b91c1c',fontWeight:'700'} : null")
+_LETAKY_CS_COMP = ("(p) => { const f=p.colDef.field; const b=p.data && p.data._bg && p.data._bg[f];"
+                   " return b ? {backgroundColor:b, color:(p.data._fg[f]||'#000'), fontWeight:'700',"
+                   " whiteSpace:'nowrap'} : {whiteSpace:'nowrap'}; }")
+# Hlídaná buňka ze sjetiny (nula, u finální i záporná cena) — barvy nese řádek v _nula.
+_LETAKY_CS_NULA = ("(p) => { const s = p.data && p.data._nula && p.data._nula[p.colDef.field];"
+                   " return s ? {backgroundColor:s[0], color:s[1], fontWeight:'700'} : null; }")
+
+
+def _letaky_label(druh):
+    """Popisky dopočítaných sloupců (finální sestava má NC3-ANC v Kč)."""
+    return {"nc3_anc": "NC3-ANC (Kč)" if _letaky_nc3_kc(druh) else "NC3-ANC",
+            "nc_anc": "NC/ANC", "rozdil_korekce": "rozdíl korekce",
+            "akcni_prirazka": "Akční přirážka"}
+
+
+def _letaky_comp_bunky(r, druh):
+    """Dopočítané sloupce řádku pro grid: zobrazené hodnoty + barvy (_barva/_bg/_fg)."""
+    rk = r.get("rozdil_korekce")
+    row = {"nc3_anc": (_castka if _letaky_nc3_kc(druh) else _pct)(r.get("nc3_anc")),
+           "nc_anc": _pct(r.get("nc_anc")),
+           "rozdil_korekce": _pct(rk) if rk is not None else "—",
+           "akcni_prirazka": _pct(r.get("akcni_prirazka"))}
+    barvy = {c: _letaky_klasifikuj(c, r.get(c), druh) for c in _LETAKY_SLOUPCE}
+    row["_barva"] = {c: b for c, b in barvy.items() if b}
+    row["_bg"] = {c: _LETAKY_BARVA[b] for c, b in barvy.items() if b}
+    row["_fg"] = {c: _LETAKY_TEXT[b] for c, b in barvy.items() if b}
+    return row
+
+
 def _letaky_druh(v):
     """Normalizace druhu sestavy (staré sestavy bez hodnoty = kontrolní)."""
     return "finalni" if v == "finalni" else "kontrolni"
@@ -5574,9 +5667,9 @@ def _letaky_sufix(druh):
 
 def _letaky_pristup(p, druh=None):
     """Smí do dlaždice „Kontrolní data letáků" (vč. čtenáře — jen prohlížení + stažení).
-    Bez `druh` = smí aspoň na jeden druh sestav."""
+    Bez `druh` = smí aspoň na jeden druh sestav nebo na záložku Info NC3-ANC."""
     if druh is None:
-        return any(_letaky_pristup(p, d) for d in LETAKY_DRUHY)
+        return any(_letaky_pristup(p, d) for d in LETAKY_DRUHY) or _nc3info_pristup(p)
     return (_letaky_muze_nahrat(p, druh)
             or f"cenopripad_ctenar_letaky{_letaky_sufix(druh)}" in p)
 
@@ -5600,9 +5693,58 @@ def _letaky_vidi_vse(p, druh="kontrolni"):
                                  for r in ("office", "ctenar"))
 
 
+def _letaky_smi_detail(prava, pripad, user_id):
+    """Smí otevřít detail sestavy — stejné pravidlo jako `_letaky_seznam`: kdo nevidí
+    všechny sestavy druhu (žadatel), jen své. Detail jde otevřít i odkazem z e-mailu
+    „?letaky=<id>", který žadatel dostane ke každé nové sestavě svého druhu."""
+    druh = _letaky_druh(pripad.get("druh"))
+    if not _letaky_pristup(prava, druh):
+        return False
+    if _letaky_vidi_vse(prava, druh):
+        return True
+    return user_id is not None and str(pripad.get("zadavatel_id")) == str(user_id)
+
+
 def _letaky_dostupne_druhy(p):
     """Druhy sestav, na které uživatel vidí (pořadí dle LETAKY_DRUHY)."""
     return [d for d in LETAKY_DRUHY if _letaky_pristup(p, d)]
+
+
+# ── Info NC3-ANC k vyjádření (třetí záložka „Kontrolní data letáků") ──
+# Z finálních sestav všechny řádky s modrým NC3-ANC; nákupčí vidí jen své (sloupec
+# „Nákupčí" ze sjetiny) a do prvního sloupce píše vyjádření. Práva musí sedět
+# s intranet_prava.py (podskupina „Info NC3-ANC k vyjádření").
+LETAKY_NC3INFO = "nc3info"
+LETAKY_ZALOZKY = {**LETAKY_DRUHY, LETAKY_NC3INFO: "Info NC3-ANC k vyjádření"}
+NC3INFO_PRAVO_SPRAVA = "cenopripad_nc3info_sprava"
+NC3INFO_PRAVO_NAKUP_PREFIX = "cenopripad_nc3info_nakup_"   # + kód nákupčího malými
+_NC3INFO_MAX = 1000          # max. délka vyjádření (znaků)
+_NC3INFO_MAX_VLOZENI = 5000  # strop buněk na jedno vložení (Ctrl+V / Delete výběru)
+
+
+def _nc3info_kody(p):
+    """Kódy nákupčího (CK, NP…), jejichž řádky uživatel vidí a smí k nim psát."""
+    n = len(NC3INFO_PRAVO_NAKUP_PREFIX)
+    return {x[n:].upper() for x in p if x.startswith(NC3INFO_PRAVO_NAKUP_PREFIX)}
+
+
+def _nc3info_pise_vse(p):
+    """Píše vyjádření za kohokoli: správa záložky a správce modulu."""
+    return _je_spravce(p) or NC3INFO_PRAVO_SPRAVA in p
+
+
+def _nc3info_vidi_vse(p):
+    """Vidí řádky všech nákupčích: správa a kdo vidí všechny finální sestavy
+    (Office / Čtenář finální — ti jen čtou a exportují)."""
+    return _nc3info_pise_vse(p) or _letaky_vidi_vse(p, "finalni")
+
+
+def _nc3info_pristup(p):
+    return _nc3info_vidi_vse(p) or bool(_nc3info_kody(p))
+
+
+def _nc3info_smi_psat(p, nak):
+    return _nc3info_pise_vse(p) or (nak or "").upper() in _nc3info_kody(p)
 
 
 def _excel_sloupec(idx):
@@ -5985,65 +6127,148 @@ def _letaky_chat_pridej(pid, user_id, jmeno, zprava):
 
 
 def _letaky_notifikuj_komentar(pripad, autor_id, autor_jmeno, zprava):
-    """Po novém komentáři: e-mail + zvoneček všem s právy a žadateli (kromě autora)."""
+    """Po novém komentáři: zvoneček + e-mail bez přílohy — bez autora a žadatelů cizích
+    sestav, se zadavatelem sestavy (viz `_letaky_emaily_prijemci`)."""
     try:
         cislo = pripad.get("cislo") or ""
         popis = (zprava or "").strip()
         if len(popis) > 200:
             popis = popis[:200] + "…"
         druh = _letaky_druh(pripad.get("druh"))
-        s = _letaky_sufix(druh)
         text = f"💬 {autor_jmeno} přidal(a) komentář k sestavě letáků {cislo}: {popis}"
-        # Příjemci jen z práv daného druhu — finální sestavy nesmí „prosáknout"
-        # notifikací k lidem bez práv Finální.
-        prava = (f"cenopripad_office_letaky{s}", f"cenopripad_zadatel_letaky{s}",
-                 "cenopripad_spravce", "vse")
-        prijemci_id = intranet_data.ziskej_uzivatele_s_pravem(*prava) or {}
-        ids = set(int(u) for u in prijemci_id if u is not None)
-        if pripad.get("zadavatel_id"):
-            ids.add(int(pripad["zadavatel_id"]))
-        for uid in ids:
-            try:
-                if int(uid) == int(autor_id):
-                    continue
-            except (TypeError, ValueError):
-                continue
+        for uid in _letaky_zvonecek_prijemci(druh, autor_id, pripad.get("zadavatel_id")):
             intranet_notifikace.pridej(uid, text, "info")
-        # e-maily: práva + žadatel
-        emaily = list(_emaily_s_pravy(*[p for p in prava if p != "vse"]))
-        ez = _email_uzivatele(pripad.get("zadavatel_id"))
-        if ez:
-            emaily.append(ez)
-        _odesli_emaily(emaily, f"Kontrolní data letáků {cislo} ({LETAKY_DRUHY[druh]}) "
-                               "— nový komentář", text)
+        _odesli_emaily(_letaky_emaily_prijemci(druh, autor_id, pripad.get("zadavatel_id")),
+                       f"Kontrolní data letáků {cislo} ({LETAKY_DRUHY[druh]}) "
+                       "— nový komentář", text, _letaky_odkaz(pripad.get("id")))
     except Exception as e:
         print(f"[letaky] _letaky_notifikuj_komentar: {e}")
 
 
+def _letaky_emaily_prijemci(druh, autor_id, vlastnik_id=None):
+    """Příjemci e-mailů o sestavě letáků daného druhu (nová sestava i komentář):
+    - Office / správce / admin a žadatel se čtenářem = kdo vidí VŠECHNY sestavy druhu
+      (`_letaky_vidi_vse`); čistý čtenář ne (jen prohlíží, maily nikdy nedostával),
+    - + `vlastnik_id` = zadavatel sestavy (i bez práv), u komentáře,
+    - BEZ autora (kdo sestavu nahrál / komentář napsal) a bez žadatelů cizích sestav
+      (ti ji stejně neotevřou — viz `_letaky_smi_detail`)."""
+    s = _letaky_sufix(druh)
+    vidi_vse = {e.strip().lower() for e in _emaily_s_pravy(
+        f"cenopripad_office_letaky{s}", f"cenopripad_ctenar_letaky{s}",
+        "cenopripad_spravce") if e}
+    emaily = [e for e in _emaily_s_pravy(f"cenopripad_office_letaky{s}",
+                                         f"cenopripad_zadatel_letaky{s}",
+                                         "cenopripad_spravce")
+              if e and e.strip().lower() in vidi_vse]
+    if vlastnik_id:
+        emaily.append(_email_uzivatele(vlastnik_id))
+    autor = (_email_uzivatele(autor_id) or "").strip().lower() if autor_id else ""
+    vysledek = {}
+    for e in emaily:
+        k = (e or "").strip().lower()
+        if "@" in k and k != autor:
+            vysledek.setdefault(k, e.strip())
+    return list(vysledek.values())
+
+
+def _letaky_zvonecek_prijemci(druh, autor_id, vlastnik_id=None):
+    """ID příjemců zvonečku — stejné pravidlo jako `_letaky_emaily_prijemci` (kdo vidí
+    všechny sestavy druhu + zadavatel sestavy, bez autora). Finální sestavy tak
+    „neprosáknou" k lidem bez práv Finální a žadatel nedostane cizí sestavy."""
+    s = _letaky_sufix(druh)
+
+    def _ids(*prava):
+        out = set()
+        for u in (intranet_data.ziskej_uzivatele_s_pravem(*prava, "vse") or {}):
+            try:
+                out.add(int(u))
+            except (TypeError, ValueError):
+                pass
+        return out
+
+    ids = (_ids(f"cenopripad_office_letaky{s}", f"cenopripad_zadatel_letaky{s}",
+                "cenopripad_spravce")
+           & _ids(f"cenopripad_office_letaky{s}", f"cenopripad_ctenar_letaky{s}",
+                  "cenopripad_spravce"))
+    if str(vlastnik_id or "").isdigit():
+        ids.add(int(vlastnik_id))
+    if str(autor_id or "").isdigit():   # autor až po vlastníkovi (komentuje svou sestavu)
+        ids.discard(int(autor_id))
+    return sorted(ids)
+
+
+def _letaky_odkaz(pid):
+    """Odkaz z e-mailu rovnou na detail sestavy (čte `cenopripad_page`, ?letaky=<id>)."""
+    return _app_url(f"?letaky={int(pid)}") if str(pid or "").isdigit() else _app_url()
+
+
+def _letaky_posli_novou_sestavu_sync(predmet, text, odkaz, prijemci, export=None):
+    """Odeslání mailu o nové sestavě s Označenou sestavou v příloze (`export` =
+    (bajty | None, název | chyba) z `_letaky_export_xlsx`). Nad limit SMTP serveru
+    (SIZE) nebo při chybě exportu odejde bez přílohy s odkazem na Export v portálu."""
+    prilohy = None
+    data, nazev = export or (None, "export neproběhl")
+    limit = intranet_emaily.max_velikost_zpravy() if data else None
+    if not data:
+        print(f"[letaky] příloha k e-mailu: {nazev}")
+        pozn = ("\n\nOznačenou sestavu se nepodařilo přiložit — stáhněte ji v portálu "
+                "tlačítkem Export.")
+    elif limit and len(data) * 4 // 3 + 64 * 1024 > limit:   # base64 + text a hlavičky
+        pozn = (f"\n\nOznačená sestava ({len(data) / 1048576:.1f} MB) je na přílohu "
+                "příliš velká — stáhněte ji v portálu tlačítkem Export.")
+    else:
+        prilohy = [(nazev, data)]
+        pozn = "\n\nV příloze je Označená sestava (stejná jako Export v portálu)."
+    _posli_emaily_sync(prijemci, predmet, text + pozn, odkaz, prilohy)
+
+
+async def _letaky_posli_novou_sestavu(pid, predmet, text, odkaz, prijemci):
+    export = None
+    if pid:
+        try:   # stejně jako tlačítko Export — mimo event loop
+            export = await run.cpu_bound(_letaky_export_xlsx, pid)
+        except Exception as e:
+            export = (None, str(e))
+    await asyncio.to_thread(_letaky_posli_novou_sestavu_sync, predmet, text, odkaz,
+                            prijemci, export)
+
+
 def _letaky_notifikuj(cislo, kanal, chyb, pocet, zadavatel_jmeno, zadavatel_id,
-                      druh="kontrolni"):
-    """Zvoneček + e-mail všem s právy daného druhu (Office/žadatel Letáková kontrola,
-    správce) kromě zadavatele."""
+                      druh="kontrolni", pid=None):
+    """Zvoneček + e-mail s odkazem na sestavu a Označenou sestavou v příloze — oboje
+    stejným lidem: kdo vidí všechny sestavy druhu, bez zadavatele (viz
+    `_letaky_zvonecek_prijemci` / `_letaky_emaily_prijemci`)."""
     try:
         druh = _letaky_druh(druh)
-        s = _letaky_sufix(druh)
-        prava = (f"cenopripad_office_letaky{s}", f"cenopripad_zadatel_letaky{s}",
-                 "cenopripad_spravce", "vse")
         text = (f"📰 Nová {LETAKY_DRUHY[druh].lower()} letáků {cislo} "
                 f"({LETAKY_KANALY.get(kanal, kanal)}) "
                 f"od {zadavatel_jmeno}: {pocet} řádků, {chyb} chyb K2. "
                 f"Prosím zkontrolujte a případně proveďte nápravu.")
-        prijemci = intranet_data.ziskej_uzivatele_s_pravem(*prava)  # {id: jmeno}
-        for uid in (prijemci or {}):
-            try:
-                if uid is None or int(uid) == int(zadavatel_id):
-                    continue
-            except (TypeError, ValueError):
-                continue
+        for uid in _letaky_zvonecek_prijemci(druh, zadavatel_id):
             intranet_notifikace.pridej(uid, text, "info")
-        _odesli_emaily(_emaily_s_pravy(*[p for p in prava if p != "vse"]),
-                       f"Kontrolní data letáků — nová sestava {cislo} "
-                       f"({LETAKY_DRUHY[druh]})", text)
+        prijemci_emailu = _letaky_emaily_prijemci(druh, zadavatel_id)
+        if not prijemci_emailu:
+            return
+        args = (f"Kontrolní data letáků — nová sestava {cislo} ({LETAKY_DRUHY[druh]})",
+                text, _letaky_odkaz(pid), prijemci_emailu)
+        try:
+            asyncio.get_running_loop()
+            v_aplikaci = True
+        except RuntimeError:
+            v_aplikaci = False
+        if v_aplikaci:   # nahrání nečeká na export a SMTP
+            background_tasks.create(_letaky_posli_novou_sestavu(pid, *args),
+                                    name="letaky_email_nova_sestava")
+            return
+        # mimo event loop (skript, test) → synchronně (mimo `except`, ať se chyby
+        # SMTP/IMAP v logu neřetězí s RuntimeError)
+        export = None
+        if pid:
+            try:
+                export = _letaky_export_xlsx(pid)
+            except Exception as e:
+                export = (None, str(e))
+        _letaky_posli_novou_sestavu_sync(*args, export)
     except Exception as e:
         print(f"[letaky] _letaky_notifikuj: {e}")
 
@@ -6211,16 +6436,418 @@ def _letaky_export_xlsx(pid):
     return buf.getvalue(), nazev
 
 
+_NC3INFO_ZELENA = "#e2efda"    # zapisovatelný sloupec (v aplikaci i v exportu)
+_NC3INFO_CSS = f".nc3i-grid .ag-cell.zk-zel {{ background-color: {_NC3INFO_ZELENA}; }}"
+
+
+def _nc3info_kdy(v):
+    return v.strftime("%d.%m.%Y %H:%M") if isinstance(v, datetime.datetime) else str(v or "")
+
+
+def _nc3info_akce(dd):
+    """Akce řádku = období akce ze sjetiny („16.12.26 – 30.12.26"), jinak termín."""
+    for od_k, do_k in (("Akce období od", "Akce období do"), ("Termín od", "Termín do")):
+        casti = [str(dd.get(k) or "").strip() for k in (od_k, do_k)]
+        if any(casti):
+            return " – ".join(c for c in casti if c)
+    return "—"
+
+
+def _nc3info_sestava(r):
+    return f"{r['cislo']} · {r.get('nazev') or ''}".rstrip(" ·")
+
+
+def _nc3info_nacti(prava):
+    """Řádky s modrým NC3-ANC ze všech finálních sestav, které uživatel smí vidět
+    (nákupčí jen své dle sloupce „Nákupčí"). → (řádky | None při chybě DB, klíče dat
+    v pořadí prvního výskytu). Nejnovější sestava první."""
+    conn = intranet_data.get_db_connection()
+    if not conn:
+        return None, []
+    try:
+        cur = conn.cursor(dictionary=True)
+        # SQL je jen předfiltr (modrá je vždy > 0); o barvě rozhoduje _letaky_klasifikuj.
+        cur.execute("SELECT r.id, r.k2_chyba, r.nc3_anc, r.nc_anc, r.rozdil_korekce, "
+                    "r.akcni_prirazka, r.data_json, r.vyjadreni, r.vyjadril, r.vyjadreno, "
+                    "p.cislo, p.nazev, p.kanal, p.datum_zadani "
+                    "FROM letaky_radky r JOIN letaky_pripady p ON p.id=r.pripad_id "
+                    "WHERE p.druh='finalni' AND r.nc3_anc > 0 ORDER BY p.id DESC, r.poradi")
+        rows = cur.fetchall()
+        cur.close()
+    except Exception as e:
+        print(f"[Cenopripad] _nc3info_nacti: {e}")
+        return None, []
+    finally:
+        conn.close()
+    vidi_vse, kody = _nc3info_vidi_vse(prava), _nc3info_kody(prava)
+    out, klice = [], {}
+    for r in rows:
+        if _letaky_klasifikuj("nc3_anc", r.get("nc3_anc"), "finalni") != "excel_blue":
+            continue
+        try:
+            dd = json.loads(r["data_json"]) if r.get("data_json") else {}
+        except Exception:
+            dd = {}
+        nak = str(dd.get("Nákupčí") or "").strip().upper()
+        if not vidi_vse and nak not in kody:
+            continue
+        klice.update(dict.fromkeys(dd))
+        r["dd"], r["nak"] = dd, nak
+        out.append(r)
+    return out, list(klice)
+
+
+def _nc3info_uloz(polozky, prava, user_name):
+    """Zapíše vyjádření do více řádků v jedné transakci (i jedna buňka).
+    polozky = [(radek_id, očekávaná, nová)]. Souběh se hlídá po řádcích jako v Zalistovací
+    komisi — řádek, který mezitím změnil někdo jiný, se přeskočí. Právo se ověřuje znovu
+    proti DB (kód nákupčího na řádku). → [(radek_id, ok, zpráva, hodnota, vyjádřil, kdy)]"""
+    def _vse_chyba(msg):
+        return [(rid, False, msg, ocek, "", "") for rid, ocek, _ in polozky]
+
+    if not polozky:
+        return []
+    conn = intranet_data.get_db_connection()
+    if not conn:
+        return _vse_chyba("Není spojení s databází.")
+    vysl, zmeny = [], []
+    ted = datetime.datetime.now().replace(microsecond=0)
+    try:
+        cur = conn.cursor(dictionary=True)
+        ids = [p[0] for p in polozky]
+        cur.execute("SELECT r.id, r.data_json, r.vyjadreni, r.vyjadril, r.vyjadreno, p.druh "
+                    "FROM letaky_radky r JOIN letaky_pripady p ON p.id=r.pripad_id "
+                    f"WHERE r.id IN ({','.join(['%s'] * len(ids))}) FOR UPDATE", tuple(ids))
+        db = {r["id"]: r for r in cur.fetchall()}
+        for rid, ocek, nova in polozky:
+            r = db.get(rid)
+            if not r or r["druh"] != "finalni":
+                vysl.append((rid, False, "Řádek už neexistuje (sestava byla smazána?).",
+                             ocek, "", ""))
+                continue
+            try:
+                nak = str(json.loads(r["data_json"] or "{}").get("Nákupčí") or "").strip()
+            except Exception:
+                nak = ""
+            akt = (r["vyjadreni"] or "", r["vyjadril"] or "", _nc3info_kdy(r["vyjadreno"]))
+            if not _nc3info_smi_psat(prava, nak):
+                vysl.append((rid, False, f"K řádkům nákupčího {nak or '—'} nemáte právo psát.",
+                             *akt))
+            elif akt[0] != (ocek or ""):
+                vysl.append((rid, False,
+                             f"Vyjádření mezitím změnil(a) {akt[1] or 'někdo jiný'}.", *akt))
+            else:
+                vysl.append((rid, True, "", nova, user_name, _nc3info_kdy(ted)))
+                zmeny.append((nova or None, user_name, ted, rid))
+        if zmeny:
+            cur.executemany("UPDATE letaky_radky SET vyjadreni=%s, vyjadril=%s, vyjadreno=%s "
+                            "WHERE id=%s", zmeny)
+        conn.commit()
+        cur.close()
+    except Exception as e:
+        conn.rollback()
+        return _vse_chyba(f"Chyba zápisu: {e}")
+    finally:
+        conn.close()
+    return vysl
+
+
+def _nc3info_grid_radek(r, klice):
+    """Řádek gridu: vyjádření + sestava + akce + data ze sjetiny + dopočítané sloupce
+    (barvy stejné jako v detailu finální sestavy; kanál se bere ze sestavy řádku)."""
+    dd, kanal = r["dd"], r.get("kanal")
+    g = {"id": r["id"], "vyj": r.get("vyjadreni") or "", "nak": r["nak"],
+         "sestava": _nc3info_sestava(r),
+         "sestava_tip": f"{_nc3info_sestava(r)} · {LETAKY_KANALY.get(kanal, kanal)} · "
+                        f"nahráno {_nc3info_kdy(r.get('datum_zadani'))}",
+         "akce": _nc3info_akce(dd), "_k2bad": bool(r.get("k2_chyba")), "_nula": {}}
+    if r.get("vyjadril"):
+        g["_zby"], g["_zat"] = r["vyjadril"], _nc3info_kdy(r.get("vyjadreno"))
+    hlidane = _letaky_hlidane_sloupce(kanal, "finalni")
+    for i, k in enumerate(klice):
+        g[f"d_{i}"] = _letaky_bunka_hodnota(k, dd.get(k))
+        st = _letaky_bunka_styl(kanal, k, dd.get(k), "finalni") if k in hlidane else None
+        if st:
+            g["_nula"][f"d_{i}"] = list(st)
+    g.update(_letaky_comp_bunky(r, "finalni"))
+    return g
+
+
+def _nc3info_export_xlsx(radky, klice):
+    """Export záložky do .xlsx s formátováním jako v aplikaci (pevné barvy: vyjádření
+    zeleně, modré NC3-ANC, nulové/záporné ceny, chybný K2), autofiltr a ukotvení."""
+    import openpyxl
+    from openpyxl.styles import Font, PatternFill, Alignment
+    from openpyxl.utils import get_column_letter
+
+    def _fill(barva):
+        return PatternFill("solid", fgColor=barva.lstrip("#").upper())
+
+    def _font(barva):
+        return Font(bold=True, color=barva.lstrip("#").upper())
+
+    label = _letaky_label("finalni")
+    pevne = ["Vyjádření nákupčího", "Vyjádřil(a)", "Kdy", "Sestava", "Akce"]
+    hlav = pevne + klice + [label[c] for c in _LETAKY_SLOUPCE]
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Info NC3-ANC"
+    for j, h in enumerate(hlav, 1):
+        c = ws.cell(row=1, column=j, value=h)
+        c.font = Font(bold=True)
+        c.fill = _fill(_NC3INFO_ZELENA if j == 1 else "#e5e7eb")
+        c.alignment = Alignment(wrap_text=True, vertical="center")
+    k2_klic = next((k for k in klice if k in ("Kód2", "K2")), None)
+    for i, r in enumerate(radky, start=2):
+        dd, kanal = r["dd"], r.get("kanal")
+        c = ws.cell(row=i, column=1, value=r.get("vyjadreni") or None)
+        c.fill = _fill(_NC3INFO_ZELENA)
+        c.alignment = Alignment(wrap_text=True, vertical="top")
+        ws.cell(row=i, column=2, value=r.get("vyjadril") or None)
+        ws.cell(row=i, column=3, value=_nc3info_kdy(r.get("vyjadreno")) or None)
+        ws.cell(row=i, column=4, value=_nc3info_sestava(r))
+        ws.cell(row=i, column=5, value=_nc3info_akce(dd))
+        for j, k in enumerate(klice, len(pevne) + 1):
+            v = dd.get(k)
+            if k in _LETAKY_NUM_KEYS and isinstance(v, str):
+                num = cp.parse_cislo(v)
+                v = num if num is not None else v
+            if isinstance(v, float) and v != v:      # NaN
+                v = None
+            c = ws.cell(row=i, column=j, value=v)
+            if k in _LETAKY_DVE_MISTA_KEYS and isinstance(v, (int, float)):
+                c.number_format = "0.00"
+            st = _letaky_bunka_styl(kanal, k, dd.get(k), "finalni")
+            if k == k2_klic and r.get("k2_chyba"):
+                st = ("#fee2e2", "#b91c1c")
+            if st:
+                c.fill, c.font = _fill(st[0]), _font(st[1])
+        for off, col in enumerate(_LETAKY_SLOUPCE):
+            v = r.get(col)
+            c = ws.cell(row=i, column=len(pevne) + len(klice) + 1 + off, value=v)
+            c.number_format = "0.00" if col == "nc3_anc" else "0.00%"
+            b = _letaky_klasifikuj(col, v, "finalni")
+            if b:
+                c.fill, c.font = _fill(_LETAKY_BARVA[b]), _font(_LETAKY_TEXT[b])
+    for j, h in enumerate(hlav, 1):
+        sirka = 45 if j == 1 else 34 if h in _LETAKY_WIDE_KEYS else max(10, min(len(h) + 2, 22))
+        ws.column_dimensions[get_column_letter(j)].width = sirka
+    ws.freeze_panes = "F2"            # vyjádření … akce + hlavička zůstanou vidět
+    ws.auto_filter.ref = f"A1:{get_column_letter(len(hlav))}{len(radky) + 1}"
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def _nc3info_view(user_id, user_name, prava):
+    """Záložka „Info NC3-ANC k vyjádření": grid jako v Excelu (výběr, Ctrl+C/Ctrl+V,
+    Delete — sdílené se Zalistovací komisí), filtr nákupčí/akce, export do Excelu."""
+    import intranet_zalistovaci as zk
+    radky, klice = _nc3info_nacti(prava)
+    if radky is None:
+        ui.label("Data se nepodařilo načíst (databáze nedostupná).") \
+            .classes("text-red-600 p-4")
+        return
+    pise = _nc3info_pise_vse(prava) or bool(_nc3info_kody(prava))
+    zel = "vyj"
+    zdroj = {r["id"]: r for r in radky}                               # surová data (export)
+    mapa = {r["id"]: _nc3info_grid_radek(r, klice) for r in radky}   # řádky gridu
+    filtr = {"nak": "", "akce": ""}
+
+    def _zobrazene():
+        return [g for g in mapa.values()
+                if (not filtr["nak"] or g["nak"] == filtr["nak"])
+                and (not filtr["akce"] or g["akce"] == filtr["akce"])]
+
+    ui.add_css(zk._CSS + _NC3INFO_CSS)
+    ui.run_javascript(zk._ZK_JS)
+
+    ui.label("Řádky finálních sestav, kde je NC3-ANC modře (NC3 − ANC > 0 Kč). "
+             + ("Do zeleného sloupce pište jako v Excelu — Enter / dvojklik upraví buňku, "
+                "Ctrl+C / Ctrl+V kopíruje a vkládá, Delete maže výběr."
+                if pise else "Jen pro čtení.")) \
+        .classes("text-sm text-gray-500 mb-2")
+
+    def _prefiltruj():
+        data = _zobrazene()
+        # Jen v prohlížeči — zápis do grid.options by grid přestavěl (zmizí řazení/filtry).
+        grid.run_grid_method("setGridOption", "rowData", data)
+        pocet.text = f"{len(data)} řádků"
+
+    def _nastav(klic, hodnota):
+        filtr[klic] = hodnota or ""
+        _prefiltruj()
+
+    naky = sorted({g["nak"] for g in mapa.values() if g["nak"]})
+    akce = list(dict.fromkeys(g["akce"] for g in mapa.values()))   # nejnovější první
+    with ui.row().classes("w-full items-center gap-3 mb-2 flex-wrap"):
+        ui.select({"": "Všichni nákupčí", **{k: k for k in naky}}, value="", label="Nákupčí",
+                  on_change=lambda e: _nastav("nak", e.value)) \
+            .props("outlined dense").classes("min-w-44")
+        ui.select({"": "Všechny akce", **{a: a for a in akce}}, value="", label="Akce",
+                  on_change=lambda e: _nastav("akce", e.value)) \
+            .props("outlined dense").classes("min-w-56")
+        hledat = ui.input(placeholder="Hledat v tabulce…") \
+            .props("dense outlined clearable debounce=250").classes("w-64")
+        with hledat.add_slot("prepend"):
+            ui.icon("search", size="1.1rem").classes("text-gray-400")
+        ui.space()
+        pocet = ui.label(f"{len(mapa)} řádků").classes("text-sm text-gray-500")
+        btn_export = ui.button("Export do Excelu", icon="file_download") \
+            .props("outline no-caps").classes("text-emerald-700")
+
+    zel_cd = {"headerName": "Vyjádření nákupčího", "field": zel, "colId": zel,
+              "pinned": "left", "width": 280, "minWidth": 160, "editable": pise,
+              "cellClass": "zk-zel", ":tooltipValueGetter": zk._TOOLTIP_ZAPIS,
+              "cellClassRules": {":zk-sel": zk._SEL_RULE % "i>=lo&&i<=hi",
+                                 ":zk-sel-t": zk._SEL_RULE % "i===lo",
+                                 ":zk-sel-b": zk._SEL_RULE % "i===hi"},
+              ":suppressKeyboardEvent":
+                  "function(p){return !!(window.zkSel&&window.zkSel.key(p));}"}
+    if pise:
+        zel_cd["cellEditor"] = "agTextCellEditor"
+        zel_cd["cellEditorParams"] = {"maxLength": _NC3INFO_MAX}
+    k2_field = next((f"d_{i}" for i, k in enumerate(klice) if k in ("Kód2", "K2")), None)
+    hlidane = {h for kan in LETAKY_KANALY for h in _letaky_hlidane_sloupce(kan, "finalni")}
+    label = _letaky_label("finalni")
+    coldefs = [zel_cd,
+               {"headerName": "Sestava", "field": "sestava", "pinned": "left",
+                "tooltipField": "sestava_tip", "maxWidth": 220},
+               {"headerName": "Akce", "field": "akce"}]
+    for i, k in enumerate(klice):
+        cd = {"headerName": k, "field": f"d_{i}", "minWidth": 90}
+        cd.update(_letaky_coldef_typ(k, f"d_{i}"))
+        if f"d_{i}" == k2_field:
+            cd[":cellStyle"] = _LETAKY_CS_K2
+        elif k in hlidane:
+            cd[":cellStyle"] = _LETAKY_CS_NULA
+        coldefs.append(cd)
+    for c in _LETAKY_SLOUPCE:
+        coldefs.append({"headerName": label[c], "field": c, "minWidth": 120,
+                        "type": "rightAligned", ":cellStyle": _LETAKY_CS_COMP})
+
+    grid = ui.aggrid({
+        "columnDefs": coldefs,
+        "rowData": _zobrazene(),
+        "context": {"zel": zel, "pise": pise, "sel": None},
+        "defaultColDef": {"resizable": True, "sortable": True, "filter": True,
+                          "wrapHeaderText": True, "autoHeaderHeight": True,
+                          "cellDataType": False},
+        "autoSizeStrategy": {"type": "fitCellContents"},
+        "rowHeight": 28,
+        ":getRowId": "function(p){return ''+p.data.id;}",
+        # Jako v Excelu: klik buňku vybere (táhnutím rozšíří výběr), psaní/Enter/dvojklik edituje.
+        "singleClickEdit": False,
+        ":onCellMouseDown": zk._ZK_CALL.format("down"),
+        ":onCellMouseOver": zk._ZK_CALL.format("over"),
+        ":onCellFocused": zk._ZK_CALL.format("focus"),
+        ":onSortChanged": zk._ZK_CALL.format("clear"),
+        ":onFilterChanged": zk._ZK_CALL.format("clear"),
+        ":onRowDataUpdated": zk._ZK_CALL.format("clear"),   # přepnutí nákupčí / akce
+        "stopEditingWhenCellsLoseFocus": True,
+        "enableCellTextSelection": True,
+        "tooltipShowDelay": 300,
+        "animateRows": False,
+        "overlayNoRowsTemplate": '<span style="color:#64748b">Žádné řádky s modrým '
+                                 'NC3-ANC k vyjádření.</span>',
+    }).classes("zk-grid nc3i-grid w-full").style("height: 68vh")
+    grid._update_method = None   # nepřestavovat grid při změně options (zmizely by filtry)
+
+    hledat.on_value_change(
+        lambda e: grid.run_grid_method("setGridOption", "quickFilterText", e.value or ""))
+
+    async def _zapis(polozky):
+        vysl = await asyncio.to_thread(_nc3info_uloz, polozky, prava, user_name)
+        upd, chyby = [], []
+        for rid, ok, msg, akt, by, at in vysl:
+            g, z = mapa[rid], zdroj[rid]
+            g[zel] = z["vyjadreni"] = akt
+            if by:
+                g["_zby"], g["_zat"] = z["vyjadril"], z["vyjadreno"] = by, at
+            upd.append(g)
+            if not ok:
+                chyby.append(msg)
+        grid.run_grid_method("applyTransaction", {"update": upd})
+        if len(chyby) < len(vysl):
+            intranet_logger.log_activity(user_name, "Cenopřípad",
+                                         f"Info NC3-ANC: vyjádření ({len(vysl) - len(chyby)} ř.)")
+        if chyby:
+            ui.notify(f"Nezapsáno {len(chyby)} z {len(vysl)}: {chyby[0]}", type="warning")
+
+    async def _on_change(e):
+        a = e.args or {}
+        rid = (a.get("data") or {}).get("id")
+        if a.get("colId") != zel or rid not in mapa:
+            return
+        g = mapa[rid]
+        stara = g.get(zel) or ""
+        nova = str(a.get("newValue") if a.get("newValue") is not None else "").strip()
+        if not pise or nova == stara or len(nova) > _NC3INFO_MAX:
+            if pise and len(nova) > _NC3INFO_MAX:
+                ui.notify(f"Vyjádření je delší než {_NC3INFO_MAX} znaků.", type="warning")
+            grid.run_grid_method("applyTransaction", {"update": [g]})   # vrátit / oříznout
+            return
+        await _zapis([(rid, stara, nova)])
+
+    async def _on_zapis(e):
+        """Hromadný zápis z prohlížeče (Ctrl+V do výběru, Delete výběru)."""
+        if not pise:
+            return
+        polozky, dlouhe = [], 0
+        for z in ((e.args or {}).get("zmeny") or [])[:_NC3INFO_MAX_VLOZENI]:
+            rid = z.get("id") if isinstance(z, dict) else None
+            if rid not in mapa:
+                continue
+            nova = str(z.get("v") if z.get("v") is not None else "").strip()
+            if len(nova) > _NC3INFO_MAX:
+                dlouhe += 1
+                continue
+            stara = mapa[rid].get(zel) or ""
+            if nova != stara:
+                polozky.append((rid, stara, nova))
+        if dlouhe:
+            ui.notify(f"{dlouhe}× vyjádření delší než {_NC3INFO_MAX} znaků — nevloženo.",
+                      type="warning")
+        if polozky:
+            await _zapis(polozky)
+
+    grid.on("cellValueChanged", _on_change)
+    grid.on("zkZapis", _on_zapis)
+
+    async def _export():
+        try:
+            ids = [g.get("id") for g in
+                   await grid.get_client_data(method="filtered_sorted", timeout=5)]
+        except Exception:
+            ids = [g["id"] for g in _zobrazene()]   # bez odpovědi klienta: dle filtrů nahoře
+        polozky = [zdroj[i] for i in ids if i in zdroj]
+        if not polozky:
+            ui.notify("Není co exportovat.", type="warning")
+            return
+        btn_export.props("loading")
+        try:
+            data = await asyncio.to_thread(_nc3info_export_xlsx, polozky, klice)
+        finally:
+            btn_export.props(remove="loading")
+        ui.download(data, f"Info_NC3-ANC_k_vyjadreni_{datetime.date.today():%Y-%m-%d}.xlsx")
+        intranet_logger.log_activity(user_name, "Cenopřípad",
+                                     f"Info NC3-ANC: export ({len(polozky)} ř.)")
+
+    btn_export.on_click(_export)
+
+
 def _letaky_prepni_druh(druh):
-    """Přepnutí Kontrolní ↔ Finální sestavy (zavře i otevřený detail)."""
-    app.storage.user["letaky_druh"] = _letaky_druh(druh)
+    """Přepnutí Kontrolní ↔ Finální sestavy ↔ Info NC3-ANC (zavře i otevřený detail)."""
+    app.storage.user["letaky_druh"] = druh if druh == LETAKY_NC3INFO else _letaky_druh(druh)
     app.storage.user["letaky_detail"] = None
     _refresh()
 
 
 def _letaky_aktivni_druh(prava):
-    """Zvolený druh sestav, omezený na to, na co uživatel má práva."""
+    """Zvolená záložka (druh sestav / Info NC3-ANC), omezená na práva uživatele."""
     druhy = _letaky_dostupne_druhy(prava)
+    if _nc3info_pristup(prava):
+        druhy.append(LETAKY_NC3INFO)
     druh = app.storage.user.get("letaky_druh")
     if druh not in druhy:
         druh = druhy[0] if druhy else "kontrolni"
@@ -6238,9 +6865,12 @@ def _letaky_view(user_id, user_name, prava):
     # Přepínač se ukáže jen tomu, kdo má práva „Finální" (jinak vidí rovnou kontrolní).
     if len(druhy) > 1:
         with ui.row().classes("w-full mb-4"):
-            ui.toggle({d: LETAKY_DRUHY[d] for d in druhy}, value=druh,
+            ui.toggle({d: LETAKY_ZALOZKY[d] for d in druhy}, value=druh,
                       on_change=lambda e: _letaky_prepni_druh(e.value)) \
                 .props("unelevated no-caps toggle-color=green-6")
+    if druh == LETAKY_NC3INFO:
+        _nc3info_view(user_id, user_name, prava)
+        return
 
     # ── Nahrání nové sestavy (čtenář nevidí — jen prohlíží/stahuje) ──
     if _letaky_muze_nahrat(prava, druh):
@@ -6344,7 +6974,8 @@ def _letaky_view(user_id, user_name, prava):
                     user_name, "Cenopřípad",
                     f"Letáky: nová sestava {cislo} ({LETAKY_DRUHY[druh]}, {kanal}), "
                     f"{chyb} chyb K2")
-                _letaky_notifikuj(cislo, kanal, chyb, len(radky), user_name, user_id, druh)
+                _letaky_notifikuj(cislo, kanal, chyb, len(radky), user_name, user_id, druh,
+                                  pid=pid)
                 ui.notify(f"Sestava {cislo} nahrána — {len(radky)} řádků, {chyb} chyb K2.",
                           type="positive", position="top")
                 drzeny["raw"] = None
@@ -6401,6 +7032,12 @@ def _letaky_detail(pid, user_id, user_name, prava):
     if not _letaky_pristup(prava, druh):
         app.storage.user["letaky_detail"] = None
         ui.notify(f"K sestavám „{LETAKY_DRUHY[druh]}“ nemáte oprávnění.", type="warning")
+        _refresh()
+        return
+    if not _letaky_smi_detail(prava, p, user_id):
+        app.storage.user["letaky_detail"] = None
+        ui.notify("Tuto sestavu může otevřít jen její zadavatel, Office nebo správce.",
+                  type="warning")
         _refresh()
         return
     radky = _letaky_radky(pid)
@@ -6484,34 +7121,13 @@ def _letaky_detail(pid, user_id, user_name, prava):
                          "Akční PC") if k in data_keys] if "Dodavatel" in data_keys else []
     zbytek = [k for k in data_keys if k not in prvni]
     poradi_klicu = prvni + zbytek
-    _SLOUPCE = ["nc3_anc", "nc_anc", "rozdil_korekce", "akcni_prirazka"]
-    nc3_kc = _letaky_nc3_kc(druh)       # finální: NC3-ANC v Kč (jako finále)
-    _LABEL = {"nc3_anc": "NC3-ANC (Kč)" if nc3_kc else "NC3-ANC", "nc_anc": "NC/ANC",
-              "rozdil_korekce": "rozdíl korekce", "akcni_prirazka": "Akční přirážka"}
-
-    # cellStyle pro K2 (červené pozadí při chybě) a pro počítané sloupce (dle _bg/_fg).
-    _CS_K2 = ("(p) => p.data && p.data._k2bad ? "
-              "{backgroundColor:'#fee2e2',color:'#b91c1c',fontWeight:'700'} : null")
-    _CS_COMP = ("(p) => { const f=p.colDef.field; const b=p.data && p.data._bg && p.data._bg[f];"
-                " return b ? {backgroundColor:b, color:(p.data._fg[f]||'#000'), fontWeight:'700',"
-                " whiteSpace:'nowrap'} : {whiteSpace:'nowrap'}; }")
-    # Hlídaná buňka ze sjetiny (nula, u finální i záporná cena) — barvy nese řádek v _nula.
-    _CS_NULA = ("(p) => { const s = p.data && p.data._nula && p.data._nula[p.colDef.field];"
-                " return s ? {backgroundColor:s[0], color:s[1], fontWeight:'700'} : null; }")
+    _SLOUPCE = _LETAKY_SLOUPCE
+    _LABEL = _letaky_label(druh)
+    _CS_K2, _CS_COMP, _CS_NULA = _LETAKY_CS_K2, _LETAKY_CS_COMP, _LETAKY_CS_NULA
     k2_field = next((f"d_{i}" for i, k in enumerate(poradi_klicu) if k in ("Kód2", "K2")), None)
     kanal = p.get("kanal")
     nula_fieldy = {f"d_{i}": k for i, k in enumerate(poradi_klicu)
                    if k in _letaky_hlidane_sloupce(kanal, druh)}
-
-    # Číselné sloupce (ceny/množství) → zarovnat vpravo pro čitelnost.
-    _NUM_KEYS  = {"Aktuální NC", "Aktuální NC3", "Akční NC", "Akční NCK", "Akční PC", "Balení",
-                  # finále (krátké názvy)
-                  "Bal", "NC", "NC2", "NC3", "NC5", "NC4", "NC3-ANC", "ANC", "sleva NC",
-                  "PC-akce", "Přir.%", "Akce s DPH", "KOEF", "KOEF."}
-    # Sloupce zobrazené zaokrouhleně na 2 desetinná místa (zdroj je vzorec → 8.1818…).
-    _DVE_MISTA_KEYS = {"Akční PC", "PC-akce"}
-    # Dlouhé textové sloupce → omezit šířku, plný text v tooltipu.
-    _WIDE_KEYS = {"Název", "Dodavatel popis", "Dodavatel"}
 
     # Písmena sloupců z původního Excelu (grid řadí sloupce jinak než soubor, takže
     # bez písmene se „sloupec Q" v tabulce nedá dohledat).
@@ -6527,16 +7143,7 @@ def _letaky_detail(pid, user_id, user_name, prava):
         hlavicky[f"d_{i}"] = (k, pism)
         if pism:
             cd["headerTooltip"] = f"{k} — sloupec {pism} v původním souboru"
-        if k in _NUM_KEYS:
-            cd["type"] = "rightAligned"
-        if k in _DVE_MISTA_KEYS:
-            # vždy 2 desetinná místa + číslice stejné šířky → desetinné čárky pod sebou
-            cd[":valueFormatter"] = ("(p) => typeof p.value === 'number' "
-                                     "? p.value.toFixed(2) : p.value")
-            cd["cellClass"] = "tabular-nums"
-        if k in _WIDE_KEYS:
-            cd["maxWidth"] = 320
-            cd["tooltipField"] = f"d_{i}"
+        cd.update(_letaky_coldef_typ(k, f"d_{i}"))
         if f"d_{i}" == k2_field:
             cd[":cellStyle"] = _CS_K2
         elif f"d_{i}" in nula_fieldy:
@@ -6552,40 +7159,10 @@ def _letaky_detail(pid, user_id, user_name, prava):
             dd = json.loads(r["data_json"]) if r.get("data_json") else {}
         except Exception:
             dd = {}
-        def _cell(v):
-            # None/NaN → prázdné; celá čísla bez „.0" (jinak AG zobrazí „Invalid Number").
-            if v is None:
-                return ""
-            if isinstance(v, float):
-                if v != v:            # NaN
-                    return ""
-                if v.is_integer():
-                    return str(int(v))
-            return v
-        def _cell2(v):
-            # Zaokrouhlení na 2 místa jako Excel: nejdřív setřást float šum
-            # (3.1249999999999996 → 3.125), pak half-up (→ 3.13). Zůstává číslem → řazení funguje.
-            if isinstance(v, str):
-                try:
-                    v = float(v.strip().replace(",", "."))
-                except ValueError:
-                    return v
-            if isinstance(v, (int, float)) and not isinstance(v, bool) \
-                    and v == v and abs(v) != float("inf"):
-                return float(Decimal(repr(round(float(v), 9)))
-                             .quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
-            return _cell(v)
         row = {"poradi": r["poradi"]}
         for i, k in enumerate(poradi_klicu):
-            row[f"d_{i}"] = (_cell2 if k in _DVE_MISTA_KEYS else _cell)(dd.get(k))
-        row["nc3_anc"] = (_castka if nc3_kc else _pct)(r.get("nc3_anc"))
-        row["nc_anc"] = _pct(r.get("nc_anc"))
-        row["rozdil_korekce"] = _pct(r.get("rozdil_korekce")) if r.get("rozdil_korekce") is not None else "—"
-        row["akcni_prirazka"] = _pct(r.get("akcni_prirazka"))
-        barvy = {c: _letaky_klasifikuj(c, r.get(c), druh) for c in _SLOUPCE}
-        row["_barva"] = {c: b for c, b in barvy.items() if b}
-        row["_bg"] = {c: _LETAKY_BARVA[b] for c, b in barvy.items() if b}
-        row["_fg"] = {c: _LETAKY_TEXT[b] for c, b in barvy.items() if b}
+            row[f"d_{i}"] = _letaky_bunka_hodnota(k, dd.get(k))
+        row.update(_letaky_comp_bunky(r, druh))
         row["_k2bad"] = bool(r.get("k2_chyba"))
         row["_nula"] = {}
         for _f, _k in nula_fieldy.items():
@@ -9743,10 +10320,11 @@ def vykresli_cenopripad(user_id, user_name, vsechna_prava):
     `@ui.refreshable` zde dělal chybu: `refresh()` re-renderoval všechny připojené
     klienty v kontextu jednoho uživatele → všem přepínal sekci (sdílený stav přes
     `app.storage.user` + request_contextvar)."""
-    # Odkaz z e-mailu „…/cenopripad?ovozel=<id>" / „?oprava=<id>" otevře rovnou daný
-    # případ. Čte se jen tady (ne v `_vykresli_cenopripad`), aby návrat na seznam po
-    # `_refresh()` držel.
-    for klic in ("ovozel", "oprava", "ncovozel"):
+    # Odkaz z e-mailu „…/cenopripad?ovozel=<id>" / „?oprava=<id>" / „?letaky=<id>"
+    # otevře rovnou daný případ / sestavu letáků (práva hlídá `_vykresli_cenopripad`
+    # a `_letaky_detail`). Čte se jen tady (ne v `_vykresli_cenopripad`), aby návrat
+    # na seznam po `_refresh()` držel.
+    for klic in ("ovozel", "oprava", "ncovozel", "letaky"):
         try:
             z_emailu = context.client.request.query_params.get(klic)
         except Exception:

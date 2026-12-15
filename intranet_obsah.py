@@ -697,7 +697,8 @@ def vykresli_prehled(user_id, user_name, vsechna_prava):
             'cenopripad_spravce_bez_emailu', 'cenopripad_vkladatel',
             'cenopripad_zadatel_oprava', 'cenopripad_office_oprava',
             'cenopripad_spravce_oprava')) or
-        any(p.startswith('cenopripad_wp_') for p in vsechna_prava)   # Leták – WebPortál
+        any(p.startswith('cenopripad_wp_') for p in vsechna_prava) or  # Leták – WebPortál
+        any(p.startswith('cenopripad_nc3info_') for p in vsechna_prava)  # Info NC3-ANC
     ) and nastaveni.get('cenopripad_zapnuty', True)
     # Schůzky s vedoucími jsou dlaždice uvnitř Formulářů ASM → kdo má právo jen
     # na ně, musí dlaždici modulu vidět taky (stejné pravidlo jako záložka vlevo).

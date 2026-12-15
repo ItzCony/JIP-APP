@@ -955,7 +955,9 @@ async def vykresli_kompletni_intranet(client: Client, aktivni_tab='prehled'):
         # Schvalovatel – oddělení: dynamické právo cp_schval_odd_<oddělení>
         any(p.startswith('cp_schval_odd_') for p in vsechna_prava) or
         # Leták – WebPortál: vlastní práva (zadavatel / správa / nákup po kódech)
-        any(p.startswith('cenopripad_wp_') for p in vsechna_prava)
+        any(p.startswith('cenopripad_wp_') for p in vsechna_prava) or
+        # Info NC3-ANC k vyjádření (záložka Kontrolních dat letáků)
+        any(p.startswith('cenopripad_nc3info_') for p in vsechna_prava)
     )
     if _ma_cenopripad and nastaveni.get('cenopripad_zapnuty', True):
         dostupne_taby.append('cenopripad')

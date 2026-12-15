@@ -287,6 +287,21 @@ for _k in ('CK', 'DR', 'HV', 'KO', 'LT', 'ML', 'MR', 'NP', 'OZ', 'RD', 'SK', 'UP
                  f'(sloupec S v DATA_POROVNANI) — a vyjadřuje se k nim. NEVIDÍ OP a marže %.',
         'ikona': 'assignment_ind'}
 
+# Info NC3-ANC k vyjádření (záložka v „Kontrolní data letáků“): řádky finálních sestav
+# s modrým NC3-ANC. Musí sedět s NC3INFO_PRAVO_* v intranet_cenopripad.py. Office / Čtenář
+# finální sestavy záložku vidí celou jen ke čtení a exportu.
+_NC3INFO_POD = 'Info NC3-ANC k vyjádření'
+ZAKLADNI_PRAVA['cenopripad_nc3info_sprava'] = {
+    'kategorie': 'Modul Cenopřípad', 'podskupina': _NC3INFO_POD, 'nazev': 'Správa',
+    'popis': 'Vidí řádky všech nákupčích a může psát vyjádření za kohokoli.',
+    'ikona': 'admin_panel_settings'}
+for _k in ('CK', 'DR', 'HV', 'KO', 'LT', 'ML', 'MR', 'NP', 'OZ', 'RD', 'SK', 'UP', 'VI'):
+    ZAKLADNI_PRAVA[f'cenopripad_nc3info_nakup_{_k.lower()}'] = {
+        'kategorie': 'Modul Cenopřípad', 'podskupina': _NC3INFO_POD, 'nazev': f'Nákup: {_k}',
+        'popis': f'Vidí jen řádky nákupčího {_k} (sloupec „Nákupčí“ finální sestavy) '
+                 f's modrým NC3-ANC a píše k nim vyjádření.',
+        'ikona': 'assignment_ind'}
+
 # ASM Plantour — vedoucí pobočky. Kód = asm_oz.pobocka (jako _POBOCKY_NAZVY_OZ ve Formulářích ASM).
 for _kod, _pob in (('010', 'Pardubice'), ('011', 'Praha'), ('012', 'Jilemnice'), ('013', 'Most'),
                    ('014', 'Liberec'), ('017', 'Horšovský Týn'), ('019', 'Hodonín'), ('020', 'Zlín'),
