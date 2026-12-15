@@ -93,7 +93,7 @@ m = nova()
 assert set(m) == VIDI_VSE, sorted(m)
 for p, (predmet, text, prilohy) in m.items():
     assert prilohy == [("Oznacena_sestava_L00042.xlsx", stav["export"][0])], p
-    assert "V příloze je Označená sestava" in text, p
+    assert "V příloze: Oznacena_sestava_L00042.xlsx." in text, p
     assert text.endswith("Otevřít v portálu: https://portal.test/cenopripad?letaky=42"), text
 assert predmet == "Kontrolní data letáků — nová sestava L00042 (Kontrolní sestava)"
 # Nahrává Office (jiná velikost písmen v user.email) → sám mail nedostane.
@@ -101,10 +101,12 @@ assert set(nova(autor=2)) == VIDI_VSE - {"Office@X.cz"}
 # Finální: jen práva Finální + správce/admin.
 assert set(nova(druh="finalni")) == {"fin_office@x.cz", "spravce@x.cz", "vse@x.cz"}
 
-# 2) Nad limit SMTP serveru → bez přílohy, s odkazem na Export.
+# 2) Nad limit SMTP serveru → bez přílohy, s poznámkou a odkazem na sestavu.
 stav["limit"] = 1000
 m = nova()
-assert m["Office@X.cz"][2] is None and "příliš velká" in m["Office@X.cz"][1]
+assert m["Office@X.cz"][2] is None
+assert "Příliš velké na e-mail — stáhněte v portálu: Oznacena_sestava_L00042.xlsx" \
+    in m["Office@X.cz"][1]
 stav["limit"] = 10 * 1024 * 1024
 assert nova()["Office@X.cz"][2] is not None
 
@@ -113,24 +115,44 @@ for chyba in (RuntimeError("DB pryč"), (None, "Sestava nemá data.")):
     stav["export"] = chyba
     m = nova()
     assert set(m) == VIDI_VSE
-    assert all(v[2] is None and "nepodařilo přiložit" in v[1] for v in m.values())
+    assert all(v[2] is None and "Nepodařilo se přiložit" in v[1] for v in m.values())
 stav["export"] = (b"PK", "Oznacena_sestava_L00042.xlsx")
 
 # 4) Bez id sestavy → odkaz na hlavní stránku modulu.
 assert nova(pid=None)["Office@X.cz"][1].endswith("https://portal.test/cenopripad")
 
-# 5) Komentář: bez přílohy, odkaz na sestavu; zadavatel sestavy ano (i bez práv
-#    Finální), autor a cizí žadatelé ne.
+# 5) Komentář: s aktuální Označenou sestavou v příloze, odkaz na sestavu; zadavatel
+#    sestavy ano (i bez práv Finální), autor a cizí žadatelé ne.
 m = komentar("kontrolni", zadavatel=3, autor=2)   # Office komentuje sestavu žadatele 3
 assert set(m) == {"spravce@x.cz", "vse@x.cz", "zad_ctenar@x.cz", "zadatel@x.cz"}, sorted(m)
 for predmet, text, prilohy in m.values():
-    assert prilohy is None
+    assert prilohy == [("Oznacena_sestava_L00042.xlsx", b"PK")], prilohy
+    assert "V příloze: Oznacena_sestava_L00042.xlsx." in text, text
     assert text.endswith("Otevřít v portálu: https://portal.test/cenopripad?letaky=43"), text
 assert predmet == "Kontrolní data letáků X1 (Kontrolní sestava) — nový komentář"
 m = komentar("kontrolni", zadavatel=3, autor=3)   # žadatel komentuje svou
 assert set(m) == VIDI_VSE, sorted(m)
 m = komentar("finalni", zadavatel=1, autor=2)
 assert set(m) == {"fin_office@x.cz", "spravce@x.cz", "vse@x.cz", "autor@x.cz"}, sorted(m)
+
+# 5b) Přílohy obecně (2. kontrola Cenopřípadu): co se vejde do limitu, jde v příloze,
+#     větší jen zmínkou; server limit nehlásí → přiloží se vše.
+odeslane.clear()
+stav["limit"] = 64 * 1024 + 5000
+cp._posli_emaily_sync(["spravce@x.cz"], "P", "Žádost.", "https://portal.test/x",
+                      [("foto.jpg", b"j" * 2000), ("velke.pdf", b"p" * 2_000_000)])
+predmet, text, prilohy = odeslane["spravce@x.cz"]
+assert prilohy == [("foto.jpg", b"j" * 2000)], prilohy
+assert "V příloze: foto.jpg." in text and "v portálu: velke.pdf (1.9 MB)." in text, text
+assert text.endswith("Otevřít v portálu: https://portal.test/x"), text
+odeslane.clear()
+stav["limit"] = None
+cp._posli_emaily_sync(["spravce@x.cz"], "P", "Žádost.", None,
+                      [("a.pdf", b"a"), ("b.png", b"b")])
+assert odeslane["spravce@x.cz"][2] == [("a.pdf", b"a"), ("b.png", b"b")]
+odeslane.clear()
+cp._posli_emaily_sync(["spravce@x.cz"], "P", "Žádost.", None, [])   # bez příloh beze změny
+assert odeslane["spravce@x.cz"][2] is None and "příloz" not in odeslane["spravce@x.cz"][1]
 
 
 # 6) V aplikaci (běží event loop): nahrání neblokuje, export přes run.cpu_bound a
@@ -156,6 +178,23 @@ async def _v_aplikaci():
     assert volano == [cp._letaky_export_xlsx] and set(odeslane) == VIDI_VSE, sorted(odeslane)
     assert all(v[2] for v in odeslane.values())
     _zvonek_jako_mail()
+
+    # Komentář se v aplikaci volá přes to_thread → export i tak přes run.cpu_bound
+    # na hlavní smyčce, mail s přílohou na pozadí.
+    volano.clear()
+    odeslane.clear()
+    zvonek.clear()
+    await asyncio.to_thread(
+        cp._letaky_notifikuj_komentar, {"cislo": "X1", "druh": "kontrolni",
+                                        "zadavatel_id": 3, "id": 43},
+        2, "Petr Svoboda", "Cena nesedí.")
+    cekam = {"spravce@x.cz", "vse@x.cz", "zad_ctenar@x.cz", "zadatel@x.cz"}
+    for _ in range(250):
+        if set(odeslane) == cekam:
+            break
+        await asyncio.sleep(0.02)
+    assert volano == [cp._letaky_export_xlsx] and set(odeslane) == cekam, sorted(odeslane)
+    assert all(v[2] == [("Oznacena_sestava_L00042.xlsx", b"PK")] for v in odeslane.values())
 
 
 __import__("asyncio").run(_v_aplikaci())

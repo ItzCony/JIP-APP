@@ -25,7 +25,7 @@ import os
 import re
 from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
 
-from nicegui import ui, app, background_tasks, context, run
+from nicegui import ui, app, background_tasks, context, core, run
 
 import intranet_data
 import intranet_emaily
@@ -2629,8 +2629,36 @@ def _app_url(dotaz=""):
         return ""
 
 
-def _posli_emaily_sync(prijemci, predmet, text, odkaz=None, prilohy=None):
-    """`prilohy` = [(název souboru, bajty)] — stejné všem z `prijemci`."""
+def _prilohy_do_mailu(prilohy):
+    """Rozdělí přílohy [(název, bajty)] na ty, které se (v daném pořadí) vejdou do limitu
+    zprávy SMTP serveru (SIZE; base64 s řádkováním ≈ ×1,37, rezerva na text a hlavičky),
+    a popisy těch, které ne. Server limit nehlásí → přiloží se vše."""
+    if not prilohy:
+        return [], []
+    limit = intranet_emaily.max_velikost_zpravy()
+    vejde, velke, celkem = [], [], 64 * 1024
+    for nazev, data in prilohy:
+        velikost = len(data) * 4 // 3 * 78 // 76 + 1024
+        if limit and celkem + velikost > limit:
+            velke.append(f"{nazev} ({len(data) / 1048576:.1f} MB)")
+        else:
+            vejde.append((nazev, data))
+            celkem += velikost
+    return vejde, velke
+
+
+def _posli_emaily_sync(prijemci, predmet, text, odkaz=None, prilohy=None, nepripojene=()):
+    """`prilohy` = [(název souboru, bajty)] — stejné všem z `prijemci`. Co se nevejde do
+    limitu SMTP serveru, a `nepripojene` (názvy příloh, které se nepodařilo připravit),
+    odejde jen jako zmínka v textu — stáhnou se v portálu."""
+    prilohy, velke = _prilohy_do_mailu(prilohy)
+    if prilohy:
+        text += "\n\nV příloze: " + ", ".join(n for n, _ in prilohy) + "."
+    if velke:
+        text += "\n\nPříliš velké na e-mail — stáhněte v portálu: " + ", ".join(velke) + "."
+    if nepripojene:
+        text += ("\n\nNepodařilo se přiložit — stáhněte v portálu: "
+                 + ", ".join(nepripojene) + ".")
     odkaz = odkaz or _app_url()
     if odkaz:
         text = f"{text}\n\nOtevřít v portálu: {odkaz}"
@@ -2642,15 +2670,15 @@ def _posli_emaily_sync(prijemci, predmet, text, odkaz=None, prilohy=None):
             print(f"[cenopripad] e-mail {p}: {e}")
 
 
-def _odesli_emaily(prijemci, predmet, text, odkaz=None):
+def _odesli_emaily(prijemci, predmet, text, odkaz=None, prilohy=None):
     prijemci = [p for p in dict.fromkeys(prijemci) if p and "@" in p]
     if not prijemci:
         return
     try:
         asyncio.create_task(
-            asyncio.to_thread(_posli_emaily_sync, prijemci, predmet, text, odkaz))
+            asyncio.to_thread(_posli_emaily_sync, prijemci, predmet, text, odkaz, prilohy))
     except RuntimeError:
-        _posli_emaily_sync(prijemci, predmet, text, odkaz)
+        _posli_emaily_sync(prijemci, predmet, text, odkaz, prilohy)
 
 
 def _email_uzivatele(uid):
@@ -3539,14 +3567,12 @@ def _dialog_detail(pripad, user_id, user_name, prava):
                                     f"Případ má {pripad['pocet_chyb']} chyb a čeká na posouzení.")
                             if pozn:
                                 text += f"\n\nPoznámka žadatele: {pozn}"
-                            if prilohy:
-                                text += (f"\n\nPřiloženo {len(prilohy)} příloh(a/y) — "
-                                         f"otevřete případ v portálu.")
                             if not je_test:   # testovací případ NEodesílá e-maily
-                                _odesli_emaily(
+                                _odesli_emaily(   # přílohy žadatele rovnou v mailu
                                     _emaily_spravce(oddeleni),
                                     f"Cenopřípad {pripad['cislo']}: žádost o druhou kontrolu", text,
-                                    _app_url(f"?pripad={pripad['id']}"))
+                                    _app_url(f"?pripad={pripad['id']}"),
+                                    [(p["nazev"], p["data"]) for p in prilohy])
                             intranet_logger.log_activity(
                                 user_name, "Cenopřípad", f"Žádost o 2. kontrolu {pripad['cislo']}"
                                 + (f", {len(prilohy)} příloh" if prilohy else "")
@@ -6127,8 +6153,8 @@ def _letaky_chat_pridej(pid, user_id, jmeno, zprava):
 
 
 def _letaky_notifikuj_komentar(pripad, autor_id, autor_jmeno, zprava):
-    """Po novém komentáři: zvoneček + e-mail bez přílohy — bez autora a žadatelů cizích
-    sestav, se zadavatelem sestavy (viz `_letaky_emaily_prijemci`)."""
+    """Po novém komentáři: zvoneček + e-mail s aktuální Označenou sestavou v příloze — bez
+    autora a žadatelů cizích sestav, se zadavatelem sestavy (viz `_letaky_emaily_prijemci`)."""
     try:
         cislo = pripad.get("cislo") or ""
         popis = (zprava or "").strip()
@@ -6138,9 +6164,10 @@ def _letaky_notifikuj_komentar(pripad, autor_id, autor_jmeno, zprava):
         text = f"💬 {autor_jmeno} přidal(a) komentář k sestavě letáků {cislo}: {popis}"
         for uid in _letaky_zvonecek_prijemci(druh, autor_id, pripad.get("zadavatel_id")):
             intranet_notifikace.pridej(uid, text, "info")
-        _odesli_emaily(_letaky_emaily_prijemci(druh, autor_id, pripad.get("zadavatel_id")),
-                       f"Kontrolní data letáků {cislo} ({LETAKY_DRUHY[druh]}) "
-                       "— nový komentář", text, _letaky_odkaz(pripad.get("id")))
+        _letaky_odesli_se_sestavou(
+            pripad.get("id"),
+            f"Kontrolní data letáků {cislo} ({LETAKY_DRUHY[druh]}) — nový komentář", text,
+            _letaky_emaily_prijemci(druh, autor_id, pripad.get("zadavatel_id")))
     except Exception as e:
         print(f"[letaky] _letaky_notifikuj_komentar: {e}")
 
@@ -6202,35 +6229,59 @@ def _letaky_odkaz(pid):
     return _app_url(f"?letaky={int(pid)}") if str(pid or "").isdigit() else _app_url()
 
 
-def _letaky_posli_novou_sestavu_sync(predmet, text, odkaz, prijemci, export=None):
-    """Odeslání mailu o nové sestavě s Označenou sestavou v příloze (`export` =
-    (bajty | None, název | chyba) z `_letaky_export_xlsx`). Nad limit SMTP serveru
-    (SIZE) nebo při chybě exportu odejde bez přílohy s odkazem na Export v portálu."""
-    prilohy = None
+def _letaky_posli_se_sestavou_sync(predmet, text, odkaz, prijemci, export=None):
+    """Odeslání mailu s Označenou sestavou v příloze (`export` = (bajty | None,
+    název | chyba) z `_letaky_export_xlsx`). Nad limit SMTP serveru (SIZE) nebo při
+    chybě exportu odejde bez přílohy se zmínkou, ať si ji stáhnou v portálu (Export)."""
     data, nazev = export or (None, "export neproběhl")
-    limit = intranet_emaily.max_velikost_zpravy() if data else None
     if not data:
         print(f"[letaky] příloha k e-mailu: {nazev}")
-        pozn = ("\n\nOznačenou sestavu se nepodařilo přiložit — stáhněte ji v portálu "
-                "tlačítkem Export.")
-    elif limit and len(data) * 4 // 3 + 64 * 1024 > limit:   # base64 + text a hlavičky
-        pozn = (f"\n\nOznačená sestava ({len(data) / 1048576:.1f} MB) je na přílohu "
-                "příliš velká — stáhněte ji v portálu tlačítkem Export.")
-    else:
-        prilohy = [(nazev, data)]
-        pozn = "\n\nV příloze je Označená sestava (stejná jako Export v portálu)."
-    _posli_emaily_sync(prijemci, predmet, text + pozn, odkaz, prilohy)
+        _posli_emaily_sync(prijemci, predmet, text, odkaz,
+                           nepripojene=["Označená sestava (tlačítko Export)"])
+        return
+    _posli_emaily_sync(prijemci, predmet, text, odkaz, [(nazev, data)])
 
 
-async def _letaky_posli_novou_sestavu(pid, predmet, text, odkaz, prijemci):
+async def _letaky_posli_se_sestavou(pid, predmet, text, odkaz, prijemci):
     export = None
     if pid:
         try:   # stejně jako tlačítko Export — mimo event loop
             export = await run.cpu_bound(_letaky_export_xlsx, pid)
         except Exception as e:
             export = (None, str(e))
-    await asyncio.to_thread(_letaky_posli_novou_sestavu_sync, predmet, text, odkaz,
+    await asyncio.to_thread(_letaky_posli_se_sestavou_sync, predmet, text, odkaz,
                             prijemci, export)
+
+
+def _letaky_odesli_se_sestavou(pid, predmet, text, prijemci):
+    """E-mail s odkazem na detail sestavy a Označenou sestavou (.xlsx) v příloze.
+    V aplikaci na pozadí (nahrání ani komentář nečeká na export a SMTP); export vždy
+    přes `run.cpu_bound` jako tlačítko Export, i když se volá z pracovního vlákna."""
+    if not prijemci:
+        return
+    args = (predmet, text, _letaky_odkaz(pid), prijemci)
+    try:
+        asyncio.get_running_loop()
+        v_aplikaci = True
+    except RuntimeError:
+        v_aplikaci = False
+    if v_aplikaci:
+        background_tasks.create(_letaky_posli_se_sestavou(pid, *args),
+                                name="letaky_email_se_sestavou")
+        return
+    smycka = getattr(core, "loop", None)
+    if smycka is not None and smycka.is_running():   # pracovní vlákno aplikace (to_thread)
+        asyncio.run_coroutine_threadsafe(_letaky_posli_se_sestavou(pid, *args), smycka)
+        return
+    # mimo event loop (skript, test) → synchronně (mimo `except`, ať se chyby
+    # SMTP/IMAP v logu neřetězí s RuntimeError)
+    export = None
+    if pid:
+        try:
+            export = _letaky_export_xlsx(pid)
+        except Exception as e:
+            export = (None, str(e))
+    _letaky_posli_se_sestavou_sync(*args, export)
 
 
 def _letaky_notifikuj(cislo, kanal, chyb, pocet, zadavatel_jmeno, zadavatel_id,
@@ -6246,29 +6297,9 @@ def _letaky_notifikuj(cislo, kanal, chyb, pocet, zadavatel_jmeno, zadavatel_id,
                 f"Prosím zkontrolujte a případně proveďte nápravu.")
         for uid in _letaky_zvonecek_prijemci(druh, zadavatel_id):
             intranet_notifikace.pridej(uid, text, "info")
-        prijemci_emailu = _letaky_emaily_prijemci(druh, zadavatel_id)
-        if not prijemci_emailu:
-            return
-        args = (f"Kontrolní data letáků — nová sestava {cislo} ({LETAKY_DRUHY[druh]})",
-                text, _letaky_odkaz(pid), prijemci_emailu)
-        try:
-            asyncio.get_running_loop()
-            v_aplikaci = True
-        except RuntimeError:
-            v_aplikaci = False
-        if v_aplikaci:   # nahrání nečeká na export a SMTP
-            background_tasks.create(_letaky_posli_novou_sestavu(pid, *args),
-                                    name="letaky_email_nova_sestava")
-            return
-        # mimo event loop (skript, test) → synchronně (mimo `except`, ať se chyby
-        # SMTP/IMAP v logu neřetězí s RuntimeError)
-        export = None
-        if pid:
-            try:
-                export = _letaky_export_xlsx(pid)
-            except Exception as e:
-                export = (None, str(e))
-        _letaky_posli_novou_sestavu_sync(*args, export)
+        _letaky_odesli_se_sestavou(
+            pid, f"Kontrolní data letáků — nová sestava {cislo} ({LETAKY_DRUHY[druh]})",
+            text, _letaky_emaily_prijemci(druh, zadavatel_id))
     except Exception as e:
         print(f"[letaky] _letaky_notifikuj: {e}")
 
