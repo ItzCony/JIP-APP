@@ -338,8 +338,6 @@ _SOUHRN_COLS = [
     ('zisk_vydajove',       'Zisk výdajové doklady',      'Zisk výdajové doklady',  180),
     ('zisk_prijmove',       'Zisk příjmové doklady',      'Zisk příjmové doklady',  180),
     ('naklad_odvody',       'Náklad odvody sítě',         'Náklad odvody sítě',     160),
-    ('jamaro',              'JAMARO',                     'JAMARO',                 110),
-    ('mj_foods',            'MJ Foods',                   'MJ Foods',               110),
     ('kompenzace',          'Kompenzace',                 'Kompenzace',             120),
     ('zr',                  'Zr',                         'Zr',                      80),
     ('odberatelske_bonusy', 'Odběratelské bonusy',        'Odběratelské bonusy',    165),
@@ -357,8 +355,13 @@ _SOUHRN_COLS = [
     # po total se vloží vypočítaný sloupec "%"
     ('zasoby',              'Zásoby',                     'Zásoby',                 130),
 ]
-# Sloupce, které starší soubory nemají → v DB NULL, v tabulce/exportu „-".
-_SOUHRN_VOLITELNE = {'jamaro', 'mj_foods'}
+# JAMARO / MJ Foods – importují se do DB, ale NEzobrazují se v tabulce ani
+# v exportu. Starší soubory je nemají → v DB NULL. (db_sloupec, hlavička_v_excelu)
+_SKRYTE_COLS = [
+    ('jamaro',   'JAMARO'),
+    ('mj_foods', 'MJ Foods'),
+]
+_SOUHRN_VOLITELNE = {c for c, _ in _SKRYTE_COLS}
 
 # Kg sloupce – ukládají se do DB pro grafy „Přehled pro vedení", ale NEzobrazují
 # se v tabulce nákladů (proto nejsou v _SOUHRN_COLS). (db_sloupec, hlavička_v_excelu)
@@ -374,7 +377,7 @@ _KG_COLS = [
     ('operace_site',         'Operace sítě'),
 ]
 # Kompletní sada importovaných sloupců (zobrazované + Kg): (db_sloupec, hlavička_v_excelu)
-_IMPORT_COLS = [(c, h) for c, _, h, _ in _SOUHRN_COLS] + _KG_COLS
+_IMPORT_COLS = [(c, h) for c, _, h, _ in _SOUHRN_COLS] + _SKRYTE_COLS + _KG_COLS
 
 _PCT_FMT = (
     "function(p){"
@@ -1847,7 +1850,6 @@ def _priprav_souhrn_pro_grid(raw: list[dict]) -> list[dict]:
     result = []
     for rok in sorted(roky_dict.keys()):
         mesice = sorted(roky_dict[rok], key=lambda x: int(x['mesic']))
-        # None = ve všech měsících NULL (JAMARO/MJ Foods u starších dat) → „-"
         totals: dict = {c: None for c, _, _, _ in _SOUHRN_COLS}
         first  = True
         for m in mesice:
@@ -6817,7 +6819,7 @@ def _exp_tabulka(ws, cols: list[tuple], rows: list[dict], soucet: dict | None = 
             if typ == 'text':
                 v = '' if v is None else str(v)
             elif v in (None, ''):
-                v = '-' if pole in _SOUHRN_VOLITELNE else None
+                v = None
             else:
                 try:
                     v = float(v)
