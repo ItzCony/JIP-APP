@@ -1356,6 +1356,7 @@ BONUS_TYPY = [
     ('konto_r',    'Konto R',    r'konto r|reklama\b'),
     ('premium',    'Premium',    r'premium'),
 ]
+PREMIUM_DO_KONTA_O = {'Ostrava'}    # tyto pobočky: Premium řádky v souboru Konto O, pod jeho řádky
 
 
 def _bonus_typ_klic(hodnota) -> str | None:
@@ -1553,14 +1554,16 @@ def bonus_predkontrola(pobocka: str, obdobi: str, rezim: str) -> dict:
             'podklad': len(podklad)}
 
 
-def _bonus_vyhodit(p: dict, d: tuple) -> bool:
-    """A/N příznaky podkladu, které řádek z výstupu úplně odstraní."""
+def _bonus_vyhodit(klic: str, p: dict, d: tuple) -> bool:
+    """A/N příznaky podkladu, které řádek z výstupu úplně odstraní;
+    u Premium navíc jen Použitá IC začínající „:CE“."""
     typ_dokl = str(d[_I_TYP_DOKL] or '').strip()
     nadr = str(d[_I_NADR_POPIS] or '')
     dod = str(d[_I_DOD_POPIS] or '')
     ic = str(d[_I_POUZITA_IC] or '')
     return bool(
-        (p['obrat_dp'] == 'N' and typ_dokl == 'Dr.prodej')
+        (klic == 'premium' and not ic.startswith(':CE'))
+        or (p['obrat_dp'] == 'N' and typ_dokl == 'Dr.prodej')
         or (p['obrat_akce'] == 'N' and 'PC' in ic)
         or (p['tabak'] == 'N' and 'tabák' in nadr)
         or (p['pivo'] == 'N' and 'pivo' in nadr)
@@ -1673,7 +1676,7 @@ def _novy_list(wb, hlavicka: list):
 
 
 def spocitej_bonusy(pobocka: str, obdobi: str, rezim: str = 'mesic', pokrok=None) -> dict:
-    """Dopočte bonusy pro 3 typy za zvolené okno, zapíše XLSX do Zpracovano.
+    """Dopočte bonusy dle BONUS_TYPY za zvolené okno, zapíše XLSX do Zpracovano.
     Vrací {'pocty': {...}, 'radky': {...náhled}, 'soubory': {...}}."""
     import openpyxl
     from openpyxl.cell import WriteOnlyCell
@@ -1706,7 +1709,7 @@ def spocitej_bonusy(pobocka: str, obdobi: str, rezim: str = 'mesic', pokrok=None
             for klic, mapa in mapy.items():
                 p = _podklad_pro(mapa, ico, d[_I_DATUM])
                 if p is None or (rezim != 'podklad' and p['_rezim'] != rezim) \
-                        or _bonus_vyhodit(p, d):
+                        or _bonus_vyhodit(klic, p, d):
                     continue
                 okno = _okno_radku(p)
                 if d[_I_DATUM].strftime('%Y-%m') in okno:
@@ -1741,7 +1744,18 @@ def spocitej_bonusy(pobocka: str, obdobi: str, rezim: str = 'mesic', pokrok=None
         pocty = {k: 0 for k, _l, _n in BONUS_TYPY}
         nahled = {k: [] for k, _l, _n in BONUS_TYPY}
 
-        for d, klic, p, okno in _zapocitane(conn, 0.5):
+        def _vystup():
+            """(d, typ, p, okno, klic souboru) – u PREMIUM_DO_KONTA_O jde Premium
+            do Konto O až za jeho řádky; součty min. odběru zůstávají podle typu."""
+            pod = []
+            for d, typ, p, okno in _zapocitane(conn, 0.5):
+                if typ == 'premium' and pobocka in PREMIUM_DO_KONTA_O:
+                    pod.append((d, typ, p, okno, 'konto_o'))
+                else:
+                    yield d, typ, p, okno, typ
+            yield from pod
+
+        for d, typ, p, okno, klic in _vystup():
             ico = str(d[_I_ICO] or '').strip()
             castka = float(d[_I_CASTKA] or 0)
             proc = p['procento_bonusu'] or 0.0
@@ -1753,7 +1767,7 @@ def spocitej_bonusy(pobocka: str, obdobi: str, rezim: str = 'mesic', pokrok=None
             skupina = str(p['skupina'] or '').strip()
             min_odber = p['minimalni_odber']
             if min_odber is not None:
-                po_mesicich = soucty[klic].get(skupina or ico, {})
+                po_mesicich = soucty[typ].get(skupina or ico, {})
                 if sum(po_mesicich.get(m, 0.0) for m in okno) < min_odber:
                     kc = 0.0
             radek = list(d) + [proc, kc, skupina, min_odber]
@@ -2395,6 +2409,13 @@ if __name__ == '__main__':      # rychlá kontrola převodů, oken a zapisovače
     assert _bonus_typ_klic('Reklamace') is None and _bonus_typ_klic('Reklama 2026') == 'konto_r'
     assert _bonus_typ_klic('Konto O') == 'konto_o' and _bonus_typ_klic('zboží') is None
     assert _bonus_typ_klic('PREMIUM') == _bonus_typ_klic('Premium program') == 'premium'
+    _d = [None] * 18
+    _d[_I_POUZITA_IC] = ':BEZ-0900'
+    _p = dict.fromkeys(('obrat_dp', 'obrat_akce', 'tabak', 'pivo', 'ceniny',
+                        'nektar_natura', 'eso', 'premier_wines'))
+    assert _bonus_vyhodit('premium', _p, _d) and not _bonus_vyhodit('konto_o', _p, _d)
+    _d[_I_POUZITA_IC] = ':CE'                       # useknutá :CENY-PREM
+    assert not _bonus_vyhodit('premium', _p, _d)
     assert _klic_typu({'typ_bonusu': 'Reklama'}) == _klic_typu({'typ_bonusu': 'konto R'})
     assert _klic_typu({'typ_bonusu': 'ODD + Zápočet'}) == _klic_typu({'typ_bonusu': 'odd+zápočet'})
     assert _xlsx_sloupce(28)[-3:] == ['Z', 'AA', 'AB']
