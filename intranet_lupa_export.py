@@ -1285,7 +1285,8 @@ def vykresli(user_id, user_name, prava):
                 p = await pripravit()
                 if not p:
                     return
-                jmeno, data = await asyncio.to_thread(zabal, *p)
+                ico, prvni, posledni, soubory = p
+                jmeno, data = await asyncio.to_thread(zabal, ico, soubory, prvni, posledni)
                 cesta = intranet_lupa._tmp_cesta(jmeno)
                 with open(cesta, 'wb') as f:
                     f.write(data)
