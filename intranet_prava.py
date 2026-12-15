@@ -264,6 +264,12 @@ ZAKLADNI_PRAVA = {
     'dodavatel_spravce':  {'kategorie': 'Modul Nový dodavatel', 'nazev': 'Správce',  'popis': 'Vidí a může vše: opravuje, vrací k opravě a schvaluje smlouvy. Chodí mu e-mail o každé smlouvě ke schválení.', 'ikona': 'local_police'},
     'dodavatel_prijemce': {'kategorie': 'Modul Nový dodavatel', 'nazev': 'Příjemce – nastavení dodavatele', 'popis': 'Dostává e-mailem schválené podklady k nastavení dodavatele. Samo o sobě přístup do modulu nedává.', 'ikona': 'mark_email_read'},
 
+    # Prodejní aktivity – sítě — klíče musí sedět s PRAVO_* v intranet_promo_site.py.
+    'promo_site_office':   {'kategorie': 'Modul Prodejní aktivity – sítě', 'nazev': 'Office', 'popis': 'Vkládá (formulář i import „vzor formulář akce“) a upravuje akce v Přehledu akcí. Fakturaci jen čte.', 'ikona': 'edit_note'},
+    'promo_site_analytik': {'kategorie': 'Modul Prodejní aktivity – sítě', 'nazev': 'Analytik', 'popis': 'Čte vše. Zapisuje jen vypočtenou kompenzaci importem v Přehledu akcí a nahrává rozpad po pobočkách.', 'ikona': 'analytics'},
+    'promo_site_ucetni':   {'kategorie': 'Modul Prodejní aktivity – sítě', 'nazev': 'Účetní oddělení', 'popis': 'Ve Fakturaci zapisuje Č.OOD a poznámku ve všech třech zápisech (2026, OST., mimořádné). Rozpad poboček jen čte.', 'ikona': 'receipt_long'},
+    'promo_site_admin':    {'kategorie': 'Modul Prodejní aktivity – sítě', 'nazev': 'Admin', 'popis': 'Může vše včetně mazání akcí a řádků fakturace.', 'ikona': 'admin_panel_settings'},
+
 }
 
 # Leták – WebPortál (Cenopřípad): vlastní sada práv, zcela vyňatá z ostatních práv modulu.
@@ -447,6 +453,7 @@ _MODUL_KATEGORIE = {
     'Modul ASM Plantour':        'plantour_zapnuty',
     'Modul Analytické oddělení': 'analyticke_zapnuty',
     'Modul Nový dodavatel':      'dodavatel_zapnuty',
+    'Modul Prodejní aktivity – sítě': 'promo_site_zapnuty',
 }
 # Značky mají v jedné kategorii dva moduly (podskupiny).
 _MODUL_PODSKUPINA = {

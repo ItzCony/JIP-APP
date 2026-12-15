@@ -539,6 +539,7 @@ MODULY = {
     'zalistovaci_zapnuty':   ('🗳️ Modul Zalistovací komise',     'Zalistovací komise'),
     'manualy_zapnuty':       ('📖 Modul Manuály',                'Manuály'),
     'dodavatel_zapnuty':     ('🏢 Modul Nový dodavatel',         'Nový dodavatel'),
+    'promo_site_zapnuty':    ('🛒 Modul Prodejní aktivity – sítě', 'Prodejní aktivity – sítě'),
     # Má i vlastní přepínač na záložce Narozeniny v Nastavení portálu.
     'narozeniny_zapnuty':    ('Modul Narozeniny',               'Narozeniny'),
 }
