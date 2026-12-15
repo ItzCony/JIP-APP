@@ -14,6 +14,7 @@ from __future__ import annotations
 import csv
 import datetime
 import io
+import re
 
 from nicegui import ui
 import intranet_data
@@ -177,22 +178,6 @@ def inicializace_db():
                 INDEX idx_aktid (aktivita_id)
             )
         """)
-        # Migrace: pokud sloupec existuje jako DECIMAL, převést na VARCHAR
-        try:
-            cur.execute("""
-                ALTER TABLE prod_aktivity
-                MODIFY COLUMN castka_bez_dph VARCHAR(500)
-            """)
-        except Exception:
-            pass  # Sloupec už je VARCHAR nebo tabulka neexistuje
-        # Migrace: příznak ručního uzavření (1 = uzavřel člověk, auto-reverze 2→1 ho nesmí otevřít)
-        try:
-            cur.execute("""
-                ALTER TABLE prod_aktivity
-                ADD COLUMN rucni_uzavreni TINYINT(1) NOT NULL DEFAULT 0
-            """)
-        except Exception:
-            pass  # Sloupec už existuje nebo tabulka neexistuje
         conn.commit()
         _PROD_AKT_DB_INIT_HOTOVO = True
     except Exception as e:
@@ -224,6 +209,28 @@ def _uloz_audit(aktivita_id: int, uzivatel: str, akce: str,
     finally:
         cur.close()
         conn.close()
+
+
+def _terminy_uplynuly(r: dict, dnes: datetime.date) -> bool:
+    return any(isinstance(d, datetime.date) and d < dnes
+               for d in (r.get('termin_nakupu_do'), r.get('termin_prodeju_do')))
+
+
+def _novy_stav(r: dict, dnes: datetime.date) -> str | None:
+    """Stav, na který se aktivita sama přepne podle termínů (None = beze změny).
+    '1 - aktivní' → '2 - ukončeno-vyhodnotit', když termín uplynul.
+    '2 - ukončeno-vyhodnotit' → '1 - aktivní', když je termín zase platný – jen bez
+    ručního uzavření (rucni_uzavreni) a s vyplněným termínem _do."""
+    stav = r.get('aktivita')
+    uplynuly = _terminy_uplynuly(r, dnes)
+    if stav == '1 - aktivní' and uplynuly:
+        return '2 - ukončeno-vyhodnotit'
+    ma_termin = any(isinstance(r.get(k), datetime.date)
+                    for k in ('termin_nakupu_do', 'termin_prodeju_do'))
+    if (stav == '2 - ukončeno-vyhodnotit' and not r.get('rucni_uzavreni')
+            and ma_termin and not uplynuly):
+        return '1 - aktivní'
+    return None
 
 
 def _nacti_radky(filtr: dict, prava: list) -> list[dict]:
@@ -258,67 +265,32 @@ def _nacti_radky(filtr: dict, prava: list) -> list[dict]:
         radky = cur.fetchall()
         smazat_ok = _muze_smazat(prava)
 
-        # ── Auto-update stavu podle termínů ──
-        #   '1 - aktivní'             → '2 - ukončeno-vyhodnotit'  když termín uplynul
-        #   '2 - ukončeno-vyhodnotit' → '1 - aktivní'             když je termín zase platný
-        # Reverze 2→1 se provede JEN když aktivita má budoucí termín – ruční uzavření
-        # bez termínu (oba _do prázdné) tím nepřepíšeme.
+        # ── Auto-update stavu podle termínů (pravidla viz _novy_stav) ──
         dnes = datetime.date.today()
-        ids_prekcroceno = []   # 1 → 2
-        ids_obnoveno    = []   # 2 → 1
+        zmeny: dict = {}   # nový stav → seznam id
         for r in radky:
-            nakup_do  = r.get('termin_nakupu_do')
-            prodej_do = r.get('termin_prodeju_do')
-            ma_termin = (isinstance(nakup_do,  datetime.date) or
-                         isinstance(prodej_do, datetime.date))
-            terminy_uplynuly = (
-                (isinstance(nakup_do,  datetime.date) and nakup_do  < dnes) or
-                (isinstance(prodej_do, datetime.date) and prodej_do < dnes)
-            )
-            stav = r.get('aktivita')
-            rucni = bool(r.get('rucni_uzavreni'))
-            if stav == '1 - aktivní' and terminy_uplynuly:
-                r['aktivita'] = '2 - ukončeno-vyhodnotit'
-                ids_prekcroceno.append(r['id'])
-            elif (stav == '2 - ukončeno-vyhodnotit' and not rucni
-                    and ma_termin and not terminy_uplynuly):
-                r['aktivita'] = '1 - aktivní'
-                ids_obnoveno.append(r['id'])
+            stav = _novy_stav(r, dnes)
+            if stav:
+                r['aktivita'] = stav
+                zmeny.setdefault(stav, []).append(r['id'])
 
         now = datetime.datetime.now()
-        if ids_prekcroceno:
-            ph = ', '.join(['%s'] * len(ids_prekcroceno))
+        for stav, ids in zmeny.items():
+            ph = ', '.join(['%s'] * len(ids))
             cur.execute(
-                f"UPDATE prod_aktivity "
-                f"SET aktivita='2 - ukončeno-vyhodnotit', rucni_uzavreni=0, upraveno=%s "
+                f"UPDATE prod_aktivity SET aktivita=%s, rucni_uzavreni=0, upraveno=%s "
                 f"WHERE id IN ({ph})",
-                [now] + ids_prekcroceno,
+                [stav, now] + ids,
             )
-        if ids_obnoveno:
-            ph = ', '.join(['%s'] * len(ids_obnoveno))
-            cur.execute(
-                f"UPDATE prod_aktivity "
-                f"SET aktivita='1 - aktivní', rucni_uzavreni=0, upraveno=%s "
-                f"WHERE id IN ({ph})",
-                [now] + ids_obnoveno,
-            )
-        if ids_prekcroceno or ids_obnoveno:
+        if zmeny:
             conn.commit()
 
         for r in radky:
             r['_muze_smazat'] = smazat_ok
 
             # Červené zvýraznění: termín uplynul a aktivita ještě není uzavřena (stav 0–2)
-            nakup_do  = r.get('termin_nakupu_do')
-            prodej_do = r.get('termin_prodeju_do')
-            terminy_uplynuly = (
-                (isinstance(nakup_do,  datetime.date) and nakup_do  < dnes) or
-                (isinstance(prodej_do, datetime.date) and prodej_do < dnes)
-            )
-            stav = r.get('aktivita', '')
-            r['_prekcrocen'] = terminy_uplynuly and not any(
-                stav.startswith(s) for s in ('3', '7', '9')
-            )
+            r['_prekcrocen'] = _terminy_uplynuly(r, dnes) and not (
+                r.get('aktivita') or '').startswith(('3', '7', '9'))
 
             # Datum objekty → YYYY-MM-DD (ISO, pro date picker i tabulkové :format)
             for klic in ('termin_nakupu_od', 'termin_nakupu_do',
@@ -441,7 +413,6 @@ def _dialog_formular(prava: list, user_name: str,
                                       .props('pattern="[0-9 .;,]*"')
 
                                 def _filtruj_castku(e, field=None):
-                                    import re
                                     if field is None:
                                         return
                                     ocisteno = re.sub(r'[^0-9 .;,]', '', str(e.args or ''))
@@ -460,13 +431,16 @@ def _dialog_formular(prava: list, user_name: str,
 
             # ── Fixní patička — def uloz() musí být PŘED tlačítkem ───────
             def uloz():
+                if not dlg.value:
+                    return   # dvojklik: dialog už zavřel úspěšný první klik
                 chyba_lbl.set_text('')
 
                 # Sestav dict hodnot z widgetů
                 hodnoty: dict = {}
                 for klic, *_ in SCHEMA:
                     w = vstupni_pole.get(klic)
-                    if w is None:
+                    # props('disable') zamyká jen v prohlížeči – cizí pole nepřebírat
+                    if w is None or not _muze_psat_pole(prava, klic):
                         hodnoty[klic] = None   # None = default handled below
                     else:
                         val = w.value
@@ -476,9 +450,8 @@ def _dialog_formular(prava: list, user_name: str,
                             hodnoty[klic] = val if val != '' else None
 
                 # Validace pole castka_bez_dph — jen čísla, mezery, středníky, tečky, čárky
-                import re as _re
                 castka_val = hodnoty.get('castka_bez_dph') or ''
-                if castka_val and not _re.fullmatch(r'[0-9][0-9 .;,]*', castka_val.strip()):
+                if castka_val and not re.fullmatch(r'[0-9][0-9 .;,]*', castka_val.strip()):
                     chyba_lbl.set_text('Pole „Celkem částka bez DPH" smí obsahovat jen čísla oddělená mezerou nebo středníkem.')
                     return
 
@@ -646,6 +619,8 @@ def _dialog_import_excel(prava: list, user_name: str, po_importu):
     }
     for alias, klic in _ALIASY.items():
         _label_map[alias] = klic
+    # Sloupce bez práva zápisu se ignorují (stejná práva jako ve formuláři)
+    _label_map = {h: k for h, k in _label_map.items() if _muze_psat_pole(prava, k)}
 
     with ui.dialog().props('maximized') as dlg:
         with ui.card().classes(
@@ -787,7 +762,7 @@ def _dialog_import_excel(prava: list, user_name: str, po_importu):
                                     ):
                                         ui.icon('info', color='amber-600', size='sm')
                                         ui.label(
-                                            f'Ignorované sloupce (neznámá hlavička): {", ".join(nezname)}'
+                                            f'Ignorované sloupce (neznámá hlavička nebo bez práva zápisu): {", ".join(nezname)}'
                                         ).classes('text-xs text-amber-700')
 
                                 if chyby:
@@ -839,6 +814,8 @@ def _dialog_import_excel(prava: list, user_name: str, po_importu):
 
             # ── Patička ───────────────────────────────────────────────────
             def importovat():
+                if not dlg.value:
+                    return   # dvojklik: dialog už zavřel úspěšný první klik
                 if not _nactene:
                     ui.notify('Nejsou žádná data k importu.', type='warning')
                     return
@@ -1140,6 +1117,8 @@ def vykresli(user_id: int, user_name: str, vsechna_prava: list):
                 _dialog_audit_historie(r.get('id'), r.get('nazev_akce', ''))
 
             def _evt_smaz(e):
+                if not _muze_smazat(vsechna_prava):
+                    return   # koš skrývá jen prohlížeč; událost lze poslat ručně
                 r = e.args
                 rid   = r.get('id')
                 nazev = r.get('nazev_akce', '?')
