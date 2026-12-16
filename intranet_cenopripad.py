@@ -6448,7 +6448,9 @@ def _letaky_export_xlsx(pid):
 
     buf = io.BytesIO()
     wb.save(buf)
-    nazev = f"{druh.capitalize()}_sestava_{p.get('cislo') or pid}.xlsx"
+    # Název případu = číslo letáku (např. A27O01) → „Kontrolní sestava A27O01.xlsx".
+    letak = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', '_', p.get("nazev") or "").strip(" ._")
+    nazev = f"{LETAKY_DRUHY[druh]} {letak or p.get('cislo') or pid}.xlsx"
     return buf.getvalue(), nazev
 
 
