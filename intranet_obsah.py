@@ -4884,7 +4884,7 @@ def vykresli_spravu_uzivatelu(user_email, user_name, vsechna_prava=None):
                                         ).classes('flex-1').props('outlined dense use-chips clearable')
 
                                     with ui.row().classes('w-full gap-4 mb-4'):
-                                        n_od = ui.select(list(oddeleni.keys()) + ['Bez oddělení'], value=uzivatel_db[cil_mail].get('oddeleni', 'Bez oddělení'), label='Oddělení', multiple=True).classes('flex-1').props('outlined dense use-chips')
+                                        n_od = ui.select(list(oddeleni.keys()) + ['Bez oddělení'], value=uzivatel_db[cil_mail].get('oddeleni', 'Bez oddělení').split(','), label='Oddělení', multiple=True).classes('flex-1').props('outlined dense use-chips')
 
                                         manazeri_edit = {u['id']: f"{u['jmeno_cele']} ({u.get('oddeleni', '')})" for u in sorted((u for u in uzivatel_db.values() if u['aktivni'] and u['id'] != uzivatel_db[cil_mail]['id']), key=lambda u: (cz_razeni(u.get('prijmeni', '')), cz_razeni(u.get('jmeno_cele', ''))))}
                                         aktualni_manazeri = uzivatel_db[cil_mail].get('manager_id', [])

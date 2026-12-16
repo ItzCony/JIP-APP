@@ -2508,12 +2508,14 @@ def pridej_uprav_uzivatele(email, jmeno, prijmeni, heslo_raw, nazev_role, nazev_
                 cursor.execute("INSERT INTO user_To_jobPosition (user_iduser, jobPosition_idjobPosition) VALUES (%s, %s)", (user_id, res_role[0]))
 
         cursor.execute("DELETE FROM department_To_user WHERE user_iduser=%s", (user_id,))
-        if nazev_oddeleni and nazev_oddeleni != "Bez oddělení":
-            cursor.execute("INSERT IGNORE INTO department (name) VALUES (%s)", (nazev_oddeleni,))
-            cursor.execute("SELECT iddepartment FROM department WHERE name=%s", (nazev_oddeleni,))
+        # Víc oddělení chodí jako „A,B" — vcelku by vzniklo nové oddělení bez práv.
+        for odd in [o.strip() for o in (nazev_oddeleni or '').split(',')]:
+            if not odd or odd == "Bez oddělení": continue
+            cursor.execute("INSERT IGNORE INTO department (name) VALUES (%s)", (odd,))
+            cursor.execute("SELECT iddepartment FROM department WHERE name=%s", (odd,))
             res_odd = cursor.fetchone()
             if res_odd:
-                cursor.execute("INSERT INTO department_To_user (department_iddepartment, user_iduser) VALUES (%s, %s)", (res_odd[0], user_id))
+                cursor.execute("INSERT IGNORE INTO department_To_user (department_iddepartment, user_iduser) VALUES (%s, %s)", (res_odd[0], user_id))
 
         cursor.execute("DELETE FROM user_To_privileges WHERE user_iduser=%s", (user_id,))
         if user_id != SKRYTY_ADMIN_ID:
