@@ -324,8 +324,9 @@ def _uloz_do_odeslanych(smtp: dict, msg_bytes: bytes) -> bool:
 
 
 def odesli_email_z_uctu(smtp: dict, prijemci: list, predmet: str, text: str,
-                        prilohy=None, odesilatel_jmeno: str = '', reply_to: str = '') -> tuple:
-    """Odešle JEDNU zprávu všem `prijemci` (To) z účtu `smtp` (viz nacti_smtp_uctu).
+                        prilohy=None, odesilatel_jmeno: str = '', reply_to: str = '',
+                        kopie=()) -> tuple:
+    """Odešle JEDNU zprávu všem `prijemci` (To) a `kopie` (Cc) z účtu `smtp` (viz nacti_smtp_uctu).
 
     `prilohy` = [(název_souboru, bajty)]. Na rozdíl od odesli_upozorneni_email
     vrací (ok, text): při ok=False důvod selhání, při ok=True případné varování
@@ -343,6 +344,9 @@ def odesli_email_z_uctu(smtp: dict, prijemci: list, predmet: str, text: str,
     msg['From'] = _eu.formataddr((odesilatel_jmeno, smtp["smtp_user"]), charset='utf-8') \
         if odesilatel_jmeno else smtp["smtp_user"]
     msg['To'] = ', '.join(prijemci)
+    if kopie:
+        msg['Cc'] = ', '.join(kopie)
+        prijemci = [*prijemci, *kopie]
     if reply_to:
         msg['Reply-To'] = reply_to
     msg['Subject'] = Header(predmet, 'utf-8')

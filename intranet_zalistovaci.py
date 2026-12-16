@@ -19,6 +19,11 @@ Práva (intranet_prava.ZALISTOVACI_ROLE):
                        s právem Vedoucí nákupu vidí všechny zkratky
   Komise – Import    … nevidí nic, jen nahrává soubor
 
+Mimořádná komise (spodní část přehledu) = ručně založený případ: datum vytvoření
+a položky (kód, název), u každé se značí Zpracováno Ano/Ne. Vlastní práva:
+  Zadavatel … zakládá a vidí; Office … vidí, mění Zpracováno, dostane oznámení;
+  Čtenář    … jen vidí, oznámení má v kopii. Komise – Správce smí vše.
+
 Staré tabulky (zalistovaci_komise, zalistovaci_komise_meta) se nepoužívají a
 nemažou – nový formát potřebuje původní soubor, který staré importy neukládaly.
 """
@@ -33,6 +38,7 @@ import json
 import re
 import unicodedata
 from collections import Counter
+from contextlib import closing
 
 from nicegui import background_tasks, ui
 
@@ -46,6 +52,8 @@ NAZEV = 'Zalistovací komise'
 T_SOUBOR = 'zalist_soubor'
 T_LIST = 'zalist_list'
 T_RADEK = 'zalist_radek'
+T_MIM = 'zalist_mimoradna'
+T_MIM_POL = 'zalist_mimoradna_polozka'
 
 # (klíč, název listu, výchozí zelený sloupec, hlavičky zeleného sloupce, ikona)
 LISTY = (
@@ -96,7 +104,11 @@ def prava(vsechna_prava) -> dict:
     vedouci = intranet_prava.ZALISTOVACI_VEDOUCI_NAKUPU in p
     kody = None if (admin or nakup or vedouci) else {
         k for k in intranet_prava.ZALISTOVACI_KODY if f'{prefix}{k.lower()}' in p}
+    mim_office = admin or 'zalistovaci_mim_office' in p
+    mim_zadavatel = admin or 'zalistovaci_mim_zadavatel' in p
     return {'vidi': vidi, 'pise': pise, 'kody': kody, 'admin': admin,
+            'mim_vidi': mim_office or mim_zadavatel or 'zalistovaci_mim_ctenar' in p,
+            'mim_zadava': mim_zadavatel, 'mim_zpracuje': mim_office,
             'importuje': admin or 'zalistovaci_vkladatel' in p}
 
 
@@ -146,6 +158,27 @@ def inicializace_db():
                 zapis_at DATETIME,
                 INDEX idx_list (soubor_id, list_klic, radek)
             ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci""")
+        cur.execute(f"""
+            CREATE TABLE IF NOT EXISTS {T_MIM} (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                vytvoreno DATETIME NOT NULL,
+                vytvoril VARCHAR(255)
+            ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci""")
+        cur.execute(f"""
+            CREATE TABLE IF NOT EXISTS {T_MIM_POL} (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                komise_id INT NOT NULL,
+                kod VARCHAR(20) NOT NULL,
+                nazev VARCHAR(255) NOT NULL,
+                zpracovano TINYINT NOT NULL DEFAULT 0,
+                k2 VARCHAR(40) NOT NULL DEFAULT '',
+                INDEX idx_komise (komise_id)
+            ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci""")
+        # Migrace: tabulka založená ještě bez K2
+        cur.execute("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() "
+                    "AND TABLE_NAME=%s AND COLUMN_NAME='k2'", (T_MIM_POL,))
+        if not cur.fetchone()[0]:
+            cur.execute(f"ALTER TABLE {T_MIM_POL} ADD COLUMN k2 VARCHAR(40) NOT NULL DEFAULT ''")
         conn.commit()
         _DB_HOTOVO = True
     except Exception as e:
@@ -1414,6 +1447,28 @@ async def _list_ui(soubor_id, klic, pr, user_id, user_name):
         btn_log.on_click(_dotahni_log)
 
 
+def _potvrd_smazani(co, varovani, smaz, user_name, zpet):
+    """Potvrzení nevratného smazání; `smaz` = blokující funkce vracející úspěch."""
+    with ui.dialog() as dlg, ui.card().classes('gap-3'):
+        ui.label(f'Smazat {co}?').classes('text-lg font-bold')
+        ui.label(varovani).classes('text-sm text-red-700')
+        with ui.row().classes('w-full justify-end'):
+            ui.button('Zrušit', on_click=dlg.close).props('flat no-caps')
+
+            async def _smaz():
+                ok = await asyncio.to_thread(smaz)
+                dlg.close()
+                if not ok:
+                    ui.notify('Smazání se nepodařilo.', type='negative')
+                    return
+                intranet_logger.log_activity(user_name, NAZEV, f'Smazáno: {co}')
+                ui.notify('Smazáno.', type='positive')
+                zpet()
+            ui.button('Smazat', icon='delete_forever', on_click=_smaz) \
+                .props('unelevated no-caps color=negative')
+    dlg.open()
+
+
 async def _detail_ui(soubor_id, pr, user_id, user_name, zpet):
     info = await asyncio.to_thread(_info_souboru, soubor_id)
     if not info:   # smazaný mezitím jiným uživatelem; zpet() tady ne — jsme uvnitř vykreslování
@@ -1423,31 +1478,12 @@ async def _detail_ui(soubor_id, pr, user_id, user_name, zpet):
         return
     viditelne = [l for l in LISTY if pr['vidi'][l[0]] and l[0] in info['listy']]
 
-    async def _potvrd_smazani():
-        with ui.dialog() as dlg, ui.card().classes('gap-3'):
-            ui.label(f"Smazat zápis za {_datum_txt(info['obdobi'])}?").classes('text-lg font-bold')
-            ui.label('Smaže se nahraný soubor i všechny zapsané hodnoty. Nevratné.') \
-                .classes('text-sm text-red-700')
-            with ui.row().classes('w-full justify-end'):
-                ui.button('Zrušit', on_click=dlg.close).props('flat no-caps')
-
-                async def _smaz():
-                    ok = await asyncio.to_thread(_smaz_obdobi, soubor_id)
-                    dlg.close()
-                    if not ok:
-                        ui.notify('Smazání se nepodařilo.', type='negative')
-                        return
-                    intranet_logger.log_activity(
-                        user_name, NAZEV, f"Smazán zápis {_datum_txt(info['obdobi'])}")
-                    ui.notify('Zápis smazán.', type='positive')
-                    zpet()
-                ui.button('Smazat', icon='delete_forever', on_click=_smaz) \
-                    .props('unelevated no-caps color=negative')
-        dlg.open()
-
     def _tlacitko_smazat():
         if pr['admin']:
-            ui.button(icon='delete_forever', on_click=_potvrd_smazani) \
+            ui.button(icon='delete_forever', on_click=lambda: _potvrd_smazani(
+                f"zápis za {_datum_txt(info['obdobi'])}",
+                'Smaže se nahraný soubor i všechny zapsané hodnoty. Nevratné.',
+                lambda: _smaz_obdobi(soubor_id), user_name, zpet)) \
                 .props('flat round dense color=negative').tooltip('Smazat zápis')
 
     with ui.row().classes('w-full items-center gap-2 mb-1'):
@@ -1486,6 +1522,27 @@ def _pocty_pro_uzivatele(pocty, klic, kody):
     return n, v
 
 
+def _dlazdice(datum, popis, on_click):
+    karta = ui.card().classes('p-5 gap-3 cursor-pointer rounded-2xl border border-slate-200 '
+                              'shadow-sm hover:shadow-lg hover:border-indigo-300 transition') \
+        .on('click', on_click)
+    with karta, ui.row().classes('items-center gap-3 no-wrap'):
+        ui.icon('event_note', size='2rem').classes('text-indigo-600 bg-indigo-50 p-2 rounded-xl')
+        with ui.column().classes('gap-0'):
+            ui.label(_datum_txt(datum)).classes('text-2xl font-extrabold text-gray-800 leading-tight')
+            ui.label(popis).classes('text-xs text-gray-500')
+    return karta
+
+
+def _postup(nazev, sloveso, v, n):
+    with ui.column().classes('w-full gap-1'):
+        with ui.row().classes('w-full items-center justify-between'):
+            ui.label(nazev).classes('text-sm font-semibold text-gray-700')
+            ui.label(f'{sloveso} {v} / {n}').classes('text-xs text-gray-500')
+        ui.linear_progress(value=(v / n) if n else 0, show_value=False, size='6px') \
+            .props(f"color={'positive' if n and v == n else 'indigo-5'} rounded track-color=grey-3")
+
+
 async def _prehled_ui(pr, otevri):
     data = await asyncio.to_thread(_prehled)
     if not data:
@@ -1501,24 +1558,221 @@ async def _prehled_ui(pr, otevri):
             if not viditelne:
                 continue
             d = s['obdobi']
-            with ui.card().classes('p-5 gap-3 cursor-pointer rounded-2xl border border-slate-200 '
-                                   'shadow-sm hover:shadow-lg hover:border-indigo-300 transition') \
-                    .on('click', lambda sid=s['id']: otevri(sid)):
-                with ui.row().classes('items-center gap-3 no-wrap'):
-                    ui.icon('event_note', size='2rem').classes('text-indigo-600 bg-indigo-50 p-2 rounded-xl')
-                    with ui.column().classes('gap-0'):
-                        ui.label(_datum_txt(d)).classes('text-2xl font-extrabold text-gray-800 leading-tight')
-                        ui.label(f'Zalistovací komise · {_DNY[d.weekday()]}').classes('text-xs text-gray-500')
+            with _dlazdice(d, f'Zalistovací komise · {_DNY[d.weekday()]}', lambda sid=s['id']: otevri(sid)):
                 for klic, nazev, *_ in viditelne:
                     n, v = _pocty_pro_uzivatele(s['pocty'], klic, pr['kody'])
-                    with ui.column().classes('w-full gap-1'):
-                        with ui.row().classes('w-full items-center justify-between'):
-                            ui.label(nazev).classes('text-sm font-semibold text-gray-700')
-                            ui.label(f'vyplněno {v} / {n}').classes('text-xs text-gray-500')
-                        ui.linear_progress(value=(v / n) if n else 0, show_value=False, size='6px') \
-                            .props(f"color={'positive' if n and v == n else 'indigo-5'} rounded track-color=grey-3")
+                    _postup(nazev, 'vyplněno', v, n)
                 ui.label(f"Nahrál(a) {s['imported_by'] or '—'} · {_kdy(s['imported_at'])}") \
                     .classes('text-xs text-gray-400')
+
+
+# ======================================================= MIMOŘÁDNÁ KOMISE ==
+def _mim_polozka(kod, nazev, k2):
+    """Hodnoty okének → (kód, název, K2, chyba kódu, chyba názvu); úplně prázdný řádek → None. K2 je nepovinné."""
+    kod, nazev, k2 = (re.sub(r'\s+', ' ', h or '').strip() for h in (kod, nazev, k2))
+    if not kod and not nazev and not k2:
+        return None
+    return (kod, nazev, k2, None if re.fullmatch(r'(?=.*[0-9])[0-9A-Za-z/]{1,20}', kod) else 'Zadejte platný kód',
+            None if 0 < len(nazev) <= 255 else 'Zadejte název (max. 255 znaků)')
+
+
+def _mim_nacti(sql, par=()) -> list:
+    conn = intranet_data.get_db_connection()
+    if not conn:
+        return []
+    try:
+        with closing(conn), closing(conn.cursor(dictionary=True)) as cur:
+            cur.execute(sql, par)
+            return cur.fetchall()
+    except Exception as e:
+        print(f'[zalistovaci] Chyba načtení mimořádné komise: {e}')
+        return []
+
+
+def _mim_prehled() -> list:
+    return _mim_nacti(f'SELECT k.id, k.vytvoreno, k.vytvoril, COUNT(p.id) AS n, SUM(p.zpracovano) AS hotovo '
+                      f'FROM {T_MIM} k JOIN {T_MIM_POL} p ON p.komise_id=k.id '
+                      f'GROUP BY k.id, k.vytvoreno, k.vytvoril ORDER BY k.id DESC')
+
+
+def _mim_polozky(komise_id) -> list:
+    return _mim_nacti(f'SELECT p.id, p.kod, p.nazev, p.k2, p.zpracovano, k.vytvoreno, k.vytvoril '
+                      f'FROM {T_MIM_POL} p JOIN {T_MIM} k ON k.id=p.komise_id '
+                      f'WHERE k.id=%s ORDER BY p.id', (komise_id,))
+
+
+def _mim_vytvor(polozky, user_name) -> bool:
+    conn = intranet_data.get_db_connection()
+    if not conn:
+        return False
+    try:
+        with closing(conn), closing(conn.cursor()) as cur:
+            cur.execute(f'INSERT INTO {T_MIM} (vytvoreno, vytvoril) VALUES (%s, %s)',
+                        (datetime.datetime.now().replace(microsecond=0), user_name))
+            kid = cur.lastrowid
+            cur.executemany(f'INSERT INTO {T_MIM_POL} (komise_id, kod, nazev, k2) VALUES (%s, %s, %s, %s)',
+                            [(kid, *p) for p in polozky])
+            conn.commit()
+        return True
+    except Exception as e:
+        print(f'[zalistovaci] Chyba založení mimořádné komise: {e}')
+        return False
+
+
+def _mim_zapis(*prikazy) -> bool:
+    """Provede [(sql, parametry)] v jedné transakci."""
+    conn = intranet_data.get_db_connection()
+    if not conn:
+        return False
+    try:
+        with closing(conn), closing(conn.cursor()) as cur:
+            for sql, par in prikazy:
+                cur.execute(sql, par)
+            conn.commit()
+        return True
+    except Exception as e:
+        print(f'[zalistovaci] Chyba zápisu mimořádné komise: {e}')
+        return False
+
+
+def _mim_zpracuj(polozka_id, ano) -> bool:
+    return _mim_zapis((f'UPDATE {T_MIM_POL} SET zpracovano=%s WHERE id=%s', (int(ano), polozka_id)))
+
+
+def _mim_smaz(komise_id) -> bool:
+    return _mim_zapis((f'DELETE FROM {T_MIM_POL} WHERE komise_id=%s', (komise_id,)),
+                      (f'DELETE FROM {T_MIM} WHERE id=%s', (komise_id,)))
+
+
+def _mim_oznam(polozky, user_name):
+    """Jeden e-mail: Office = příjemci, Čtenáři = kopie. Zvoneček dostanou obě role."""
+    import intranet_emaily
+    import intranet_notifikace
+    office = intranet_data.ziskej_emaily_s_pravem('zalistovaci_mim_office')
+    kopie = [e for e in intranet_data.ziskej_emaily_s_pravem('zalistovaci_mim_ctenar') if e not in office]
+    predmet = 'Zalistovací komise – založen mimořádný listing'
+    for uid in intranet_data.ziskej_uzivatele_s_pravem('zalistovaci_mim_office', 'zalistovaci_mim_ctenar'):
+        intranet_notifikace.pridej(uid, f'{predmet} ({user_name}, položek: {len(polozky)})')
+    odkaz = f'\n\nOdkaz: {intranet_data.APP_URL}' if getattr(intranet_data, 'APP_URL', '') else ''
+    seznam = '\n'.join(f'{kod} {nazev}' + (f' – K2: {k2}' if k2 else '') for kod, nazev, k2 in polozky)
+    ok, duvod = intranet_emaily.odesli_email_z_uctu(
+        intranet_data.nacti_smtp(), office, predmet,
+        f'Dobrý den,\n\n{user_name} založil(a) mimořádný listing. Prosíme o zpracování položek:\n\n{seznam}\n\n'
+        f'Najdete je v sekci „Zalistovací komise", dole v části „Mimořádná komise".{odkaz}\n\n'
+        'S pozdravem\nMoje JIPka', kopie=kopie)
+    intranet_logger.log_activity(user_name, NAZEV, 'Oznámení o mimořádné komisi: '
+                                 + (f'odesláno {len(office)}, v kopii {len(kopie)}' if ok else 'neodesláno')
+                                 + (f' – {duvod}' if duvod else ''))
+
+
+def _mim_zaloz_dialog(user_name, po_zalozeni):
+    with ui.dialog() as dlg, ui.card().classes('w-[580px] max-w-full gap-3'):
+        ui.label('Mimořádná komise').classes('text-lg font-bold')
+        seznam = ui.column().classes('w-full gap-2')
+        okenka = []
+
+        def _pridej_radek():
+            with seznam, ui.row().classes('w-full items-start gap-2 no-wrap'):
+                okenka.append((
+                    ui.input('Kód').props('outlined dense autofocus maxlength=20').classes('w-36 shrink-0'),
+                    ui.input('Název').props('outlined dense maxlength=255').classes('grow'),
+                    ui.input('K2').props('outlined dense maxlength=40').classes('w-24 shrink-0')))
+
+        _pridej_radek()
+        ui.button('Přidat položku', icon='add', on_click=_pridej_radek).props('flat no-caps color=primary')
+
+        async def _ok():
+            polozky, chyba = [], False
+            for kod, nazev, k2 in okenka:
+                p = _mim_polozka(kod.value, nazev.value, k2.value)
+                kod.error, nazev.error = p[3:] if p else (None, None)
+                if p:
+                    polozky.append(p[:3])
+                    chyba = chyba or any(p[3:])
+            if chyba:
+                return
+            if not polozky:
+                ui.notify('Zadejte aspoň jednu položku.', type='warning')
+                return
+            btn.disable()   # dvojklik by založil a rozeslal komisi dvakrát
+            if not await asyncio.to_thread(_mim_vytvor, polozky, user_name):
+                btn.enable()
+                ui.notify('Mimořádnou komisi se nepodařilo uložit.', type='negative')
+                return
+            intranet_logger.log_activity(user_name, NAZEV, f'Založena mimořádná komise, položek: {len(polozky)}')
+            background_tasks.create(asyncio.to_thread(_mim_oznam, polozky, user_name),
+                                    name='zalistovaci-mimoradna')
+            ui.notify('Mimořádná komise založena.', type='positive')
+            dlg.close()
+            po_zalozeni()
+
+        with ui.row().classes('w-full justify-end gap-2'):
+            ui.button('Zrušit', on_click=dlg.close).props('flat no-caps')
+            btn = ui.button('OK', on_click=_ok).props('unelevated no-caps color=primary')
+    dlg.open()
+
+
+async def _mim_prehled_ui(pr, user_name, otevri, obnov):
+    data = await asyncio.to_thread(_mim_prehled)
+    ui.separator().classes('my-6')
+    with ui.row().classes('w-full items-center gap-3 mb-3'):
+        ui.label('Mimořádná komise').classes('text-xl font-bold text-gray-800')
+        if pr['mim_zadava']:
+            ui.button(icon='add', on_click=lambda: _mim_zaloz_dialog(user_name, obnov)) \
+                .props('round dense unelevated color=primary aria-label="Založit mimořádnou komisi"') \
+                .tooltip('Založit mimořádnou komisi')
+    if not data:
+        ui.label('Zatím nebyla založena žádná mimořádná komise.').classes('text-sm text-gray-400')
+    with ui.element('div').classes('w-full grid gap-4') \
+            .style('grid-template-columns: repeat(auto-fill, minmax(290px, 1fr))'):
+        for k in data:
+            with _dlazdice(k['vytvoreno'], 'Mimořádná komise', lambda kid=k['id']: otevri(kid)):
+                _postup('Položky', 'zpracováno', int(k['hotovo']), k['n'])
+                ui.label(f"Zadal(a) {k['vytvoril'] or '—'} · {_kdy(k['vytvoreno'])}") \
+                    .classes('text-xs text-gray-400')
+
+
+async def _mim_detail_ui(komise_id, pr, user_name, zpet, obnov):
+    polozky = await asyncio.to_thread(_mim_polozky, komise_id)
+    with ui.row().classes('w-full items-center gap-2 mb-2'):
+        ui.button(icon='arrow_back', on_click=zpet).props('flat round dense color=primary') \
+            .tooltip('Zpět na přehled')
+        if not polozky:
+            ui.label('Mimořádná komise už neexistuje nebo ji nejde načíst.').classes('text-lg text-gray-500')
+            return
+        ui.label(f"Mimořádná komise {_datum_txt(polozky[0]['vytvoreno'])}") \
+            .classes('text-xl font-bold text-gray-800')
+        if pr['admin']:
+            ui.button(icon='delete_forever', on_click=lambda: _potvrd_smazani(
+                f"mimořádnou komisi z {_kdy(polozky[0]['vytvoreno'])}",
+                'Smažou se i všechny její položky. Nevratné.',
+                lambda: _mim_smaz(komise_id), user_name, zpet)) \
+                .props('flat round dense color=negative').tooltip('Smazat mimořádnou komisi')
+    ui.label(f"Zadal(a) {polozky[0]['vytvoril'] or '—'} · {_kdy(polozky[0]['vytvoreno'])} · "
+             f"zpracováno {sum(p['zpracovano'] for p in polozky)} / {len(polozky)}") \
+        .classes('text-sm text-gray-500 mb-3')
+
+    async def _zmen(p, ano):
+        if await asyncio.to_thread(_mim_zpracuj, p['id'], ano):
+            intranet_logger.log_activity(user_name, NAZEV, f"Mimořádná komise: {p['kod']} {p['nazev']} – "
+                                                           f"zpracováno {'Ano' if ano else 'Ne'}")
+        else:
+            ui.notify('Změnu se nepodařilo uložit.', type='negative')
+        obnov()
+
+    with ui.card().classes('w-full max-w-5xl p-5 rounded-2xl border border-slate-200 shadow-sm'), \
+            ui.grid(columns='max-content 1fr max-content max-content').classes('w-full gap-x-6 gap-y-2 items-center'):
+        for h in ('Kód', 'Název', 'K2', 'Zpracováno'):
+            ui.label(h).classes('text-xs font-semibold text-gray-500 uppercase')
+        for p in polozky:
+            ui.label(p['kod']).classes('text-sm font-mono')
+            ui.label(p['nazev']).classes('text-sm')
+            ui.label(p['k2'] or '—').classes('text-sm')
+            if pr['mim_zpracuje']:
+                ui.toggle({1: 'Ano', 0: 'Ne'}, value=p['zpracovano'],
+                          on_change=lambda e, p=p: _zmen(p, e.value)).props('dense no-caps')
+            else:
+                ui.label('Ano' if p['zpracovano'] else 'Ne').classes('text-sm font-semibold')
 
 
 def _otevri_import(user_name, po_importu):
@@ -1640,7 +1894,7 @@ async def vykresli_zalistovaci(user_id, user_name: str, vsechna_prava):
     pr = prava(vsechna_prava)
     vidi = any(pr['vidi'].values())
 
-    if not vidi and not pr['importuje']:
+    if not vidi and not pr['importuje'] and not pr['mim_vidi']:
         with ui.column().classes('items-center py-20 gap-3 w-full'):
             ui.icon('lock', size='4rem', color='grey-4')
             ui.label('Nemáte přístup k Zalistovací komisi.').classes('text-lg text-gray-400')
@@ -1648,7 +1902,7 @@ async def vykresli_zalistovaci(user_id, user_name: str, vsechna_prava):
 
     ui.add_css(_CSS)
     ui.run_javascript(_ZK_JS)
-    stav = {'soubor': None}
+    stav = {'soubor': None, 'mim': None}
 
     def _hlavicka():
         """Hlavička modulu — jen na přehledu; v detailu zápisu je nahoře pouze jeho název."""
@@ -1697,9 +1951,14 @@ async def vykresli_zalistovaci(user_id, user_name: str, vsechna_prava):
 
     @ui.refreshable
     async def obsah():
-        if stav['soubor'] is None:
+        if stav['mim'] is not None:
+            await _mim_detail_ui(stav['mim'], pr, user_name, zpet, obsah.refresh)
+        elif stav['soubor'] is None:
             _hlavicka()
-            await _prehled_ui(pr, otevri)
+            if vidi:
+                await _prehled_ui(pr, otevri)
+            if pr['mim_vidi']:
+                await _mim_prehled_ui(pr, user_name, otevri_mim, obsah.refresh)
         else:
             await _detail_ui(stav['soubor'], pr, user_id, user_name, zpet)
 
@@ -1707,11 +1966,15 @@ async def vykresli_zalistovaci(user_id, user_name: str, vsechna_prava):
         stav['soubor'] = soubor_id
         obsah.refresh()
 
-    def zpet():
-        stav['soubor'] = None
+    def otevri_mim(komise_id):
+        stav['mim'] = komise_id
         obsah.refresh()
 
-    if not vidi:
+    def zpet():
+        stav['soubor'] = stav['mim'] = None
+        obsah.refresh()
+
+    if not vidi and not pr['mim_vidi']:
         _hlavicka()
         with ui.column().classes('items-center py-16 gap-3 w-full'):
             ui.icon('upload_file', size='4rem', color='grey-4')

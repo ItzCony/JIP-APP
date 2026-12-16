@@ -160,7 +160,7 @@ ZAKLADNI_PRAVA = {
     'zalistovaci_offobchod':  {'kategorie': 'Modul Zalistovací komise', 'podskupina': 'Role komise', 'nazev': 'Komise – OffObchod', 'popis': 'Vidí listy „Změna K2“ a „Delist“ a zapisuje do zeleného sloupce P (ID změny). Může filtrovat a exportovat.', 'ikona': 'edit_note'},
     'zalistovaci_ctenar':     {'kategorie': 'Modul Zalistovací komise', 'podskupina': 'Role komise', 'nazev': 'Komise – Čtenář', 'popis': 'Vidí všechny listy, může filtrovat a exportovat, nic nezapisuje. Na listu „Sumarizace“ vidí jen řádky svých zkratek nákupčího (sloupec A) — přiřazují se v podsekci „Rozdělení nákupčích“.', 'ikona': 'visibility'},
     'zalistovaci_vkladatel':  {'kategorie': 'Modul Zalistovací komise', 'podskupina': 'Role komise', 'nazev': 'Komise – Import', 'popis': 'Smí POUZE nahrát soubor zápisu komise. NEVIDÍ žádná data a nechodí mu e-mail o nahrání.', 'ikona': 'upload_file'},
-    'zalistovaci_admin':      {'kategorie': 'Modul Zalistovací komise', 'podskupina': 'Role komise', 'nazev': 'Komise – Správce', 'popis': 'Veškerá práva k modulu: vidí a zapisuje všechny listy, nahrává zápisy a smí mazat celé období (nevratné).', 'ikona': 'local_police'},
+    'zalistovaci_admin':      {'kategorie': 'Modul Zalistovací komise', 'podskupina': 'Role komise', 'nazev': 'Komise – Správce', 'popis': 'Veškerá práva k modulu: vidí a zapisuje všechny listy, nahrává zápisy a smí mazat celé období i mimořádnou komisi (nevratné).', 'ikona': 'local_police'},
 
     # -- Modul Manuály - online čtečka firemních manuálů --
     'manualy_ctenar': {'kategorie': 'Modul Manuály', 'nazev': 'Čtenář', 'popis': 'Čte manuál online — listuje kapitolami, hledá v textu. Nesmí nahrávat novou verzi.', 'ikona': 'menu_book'},
@@ -320,7 +320,15 @@ for _kod, _pob in (('010', 'Pardubice'), ('011', 'Praha'), ('012', 'Jilemnice'),
 # Nejsou to role — jen zúží Čtenáři list Sumarizace na řádky jeho zkratek.
 # Přiřazují se jako běžná práva — editor práv je ukáže v podsekci „Rozdělení nákupčích“.
 ZALISTOVACI_ROLE = ('zalistovaci_offnakup', 'zalistovaci_offobchod', 'zalistovaci_ctenar',
-                    'zalistovaci_vkladatel', 'zalistovaci_admin')
+                    'zalistovaci_vkladatel', 'zalistovaci_admin', 'zalistovaci_mim_office',
+                    'zalistovaci_mim_zadavatel', 'zalistovaci_mim_ctenar')
+for _k, _nazev, _popis, _ikona in (
+        ('office', 'Office', 'Vidí mimořádné komise a u položek nastavuje Zpracováno Ano/Ne. Chodí mu oznámení o založení.', 'task_alt'),
+        ('zadavatel', 'Zadavatel', 'Zakládá mimořádné komise (kód a název položek) a vidí je. Zpracováno nemění.', 'add_circle'),
+        ('ctenar', 'Čtenář', 'Mimořádné komise pouze vidí. Oznámení o založení dostává v kopii.', 'visibility')):
+    ZAKLADNI_PRAVA[f'zalistovaci_mim_{_k}'] = {
+        'kategorie': 'Modul Zalistovací komise', 'podskupina': 'Mimořádná komise',
+        'nazev': f'Mimořádná komise – {_nazev}', 'popis': _popis, 'ikona': _ikona}
 ZALISTOVACI_KOD_PREFIX = 'zalistovaci_kod_'
 ZALISTOVACI_KODY = ('CK', 'DR', 'HV', 'KO', 'LT', 'ML', 'MR', 'NP', 'OZ', 'RD', 'SK', 'UP', 'VI')
 ZALISTOVACI_VEDOUCI_NAKUPU = 'zalistovaci_vedouci_nakupu'
