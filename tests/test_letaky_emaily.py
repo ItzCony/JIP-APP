@@ -5,16 +5,20 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import intranet_cenopripad as cp  # noqa: E402
+import intranet_prava  # noqa: E402
 
-# Efektivní práva příjemců. Žadatel vidí jen své sestavy → o cizích mail nedostane;
-# žadatel se čtenářem vidí vše → dostane. Čistý čtenář mail nedostává.
+# Efektivní práva příjemců. Mail i zvoneček dostane jen držitel práva „Příjemce" daného
+# druhu — žadatel, Office, čtenář, správce ani admin bez něj ne.
 PRAVA = {
     "autor@x.cz": {"cenopripad_zadatel_letaky"},             # uid 1 — nahrává
-    "Office@X.cz": {"cenopripad_office_letaky"},             # uid 2
+    "Office@X.cz": {"cenopripad_office_letaky", "cenopripad_prijemce_letaky"},   # uid 2
     "zadatel@x.cz": {"cenopripad_zadatel_letaky"},           # uid 3 — cizí žadatel
     "spravce@x.cz": {"cenopripad_spravce"},
     "vse@x.cz": {"vse"},
-    "zad_ctenar@x.cz": {"cenopripad_zadatel_letaky", "cenopripad_ctenar_letaky"},
+    "kazdy@x.cz": {"cenopripad_prijemce_letaky", "cenopripad_prijemce_letaky_oznacena",
+                   "cenopripad_prijemce_letaky_final"},
+    "nakupci@x.cz": {"cenopripad_prijemce_letaky_oznacena"},
+    "marketing@x.cz": {"cenopripad_prijemce_letaky_final"},
     "ctenar@x.cz": {"cenopripad_ctenar_letaky"},
     "bez_emailu@x.cz": {"cenopripad_spravce_bez_emailu"},
     "fin_office@x.cz": {"cenopripad_office_letaky_final"},
@@ -25,9 +29,8 @@ odeslane = {}   # příjemce → (předmět, text, přílohy)
 stav = {"export": (b"PK" + b"x" * 1000, "Oznacena_sestava_L00042.xlsx"), "limit": None}
 
 
-def _emaily_s_pravy(*klice):
-    klice = set(klice) | {"vse"}
-    return [e for e, r in PRAVA.items() if r & klice]
+def _emaily_s_pravem(*klice):
+    return [e for e, r in PRAVA.items() if r & set(klice)]
 
 
 def _odesli(p, predmet, text, prilohy=None):
@@ -57,7 +60,7 @@ cp.intranet_data.ziskej_uzivatele_s_pravem = (
 cp.intranet_notifikace.pridej = _pridej
 cp.intranet_emaily.odesli_upozorneni_email = _odesli
 cp.intranet_emaily.max_velikost_zpravy = lambda: stav["limit"]
-cp._emaily_s_pravy = _emaily_s_pravy
+cp.intranet_data.ziskej_emaily_s_pravem = _emaily_s_pravem
 cp._email_uzivatele = lambda uid: EMAIL_UID.get(int(uid)) if uid else None
 cp._letaky_export_xlsx = _export
 
@@ -85,21 +88,23 @@ def komentar(druh, zadavatel, autor):
     return odeslane
 
 
-VIDI_VSE = {"Office@X.cz", "spravce@x.cz", "vse@x.cz", "zad_ctenar@x.cz"}
+PRIJEMCI = {"Office@X.cz", "kazdy@x.cz"}
 
-# 1) Nová sestava od žadatele: jen kdo vidí vše, vše s přílohou; autor, cizí žadatel,
-#    čistý čtenář, správce bez e-mailů a Finální nic.
+# 1) Nová sestava od žadatele: jen příjemci kontrolních, vše s přílohou.
 m = nova()
-assert set(m) == VIDI_VSE, sorted(m)
+assert set(m) == PRIJEMCI, sorted(m)
 for p, (predmet, text, prilohy) in m.items():
     assert prilohy == [("Oznacena_sestava_L00042.xlsx", stav["export"][0])], p
     assert "V příloze: Oznacena_sestava_L00042.xlsx." in text, p
     assert text.endswith("Otevřít v portálu: https://portal.test/cenopripad?letaky=42"), text
 assert predmet == "Kontrolní data letáků — nová sestava L00042 (Kontrolní sestava)"
 # Nahrává Office (jiná velikost písmen v user.email) → sám mail nedostane.
-assert set(nova(autor=2)) == VIDI_VSE - {"Office@X.cz"}
-# Finální: jen práva Finální + správce/admin.
-assert set(nova(druh="finalni")) == {"fin_office@x.cz", "spravce@x.cz", "vse@x.cz"}
+assert set(nova(autor=2)) == PRIJEMCI - {"Office@X.cz"}
+# Každý druh má své příjemce.
+assert set(nova(druh="finalni")) == {"marketing@x.cz", "kazdy@x.cz"}
+m = nova(druh="oznacena")
+assert set(m) == {"nakupci@x.cz", "kazdy@x.cz"}, sorted(m)
+assert m["nakupci@x.cz"][0].endswith("(Označená sestava)"), m["nakupci@x.cz"][0]
 
 # 2) Nad limit SMTP serveru → bez přílohy, s poznámkou a odkazem na sestavu.
 stav["limit"] = 1000
@@ -114,7 +119,7 @@ assert nova()["Office@X.cz"][2] is not None
 for chyba in (RuntimeError("DB pryč"), (None, "Sestava nemá data.")):
     stav["export"] = chyba
     m = nova()
-    assert set(m) == VIDI_VSE
+    assert set(m) == PRIJEMCI
     assert all(v[2] is None and "Nepodařilo se přiložit" in v[1] for v in m.values())
 stav["export"] = (b"PK", "Oznacena_sestava_L00042.xlsx")
 
@@ -124,16 +129,16 @@ assert nova(pid=None)["Office@X.cz"][1].endswith("https://portal.test/cenopripad
 # 5) Komentář: s aktuální Označenou sestavou v příloze, odkaz na sestavu; zadavatel
 #    sestavy ano (i bez práv Finální), autor a cizí žadatelé ne.
 m = komentar("kontrolni", zadavatel=3, autor=2)   # Office komentuje sestavu žadatele 3
-assert set(m) == {"spravce@x.cz", "vse@x.cz", "zad_ctenar@x.cz", "zadatel@x.cz"}, sorted(m)
+assert set(m) == {"kazdy@x.cz", "zadatel@x.cz"}, sorted(m)
 for predmet, text, prilohy in m.values():
     assert prilohy == [("Oznacena_sestava_L00042.xlsx", b"PK")], prilohy
     assert "V příloze: Oznacena_sestava_L00042.xlsx." in text, text
     assert text.endswith("Otevřít v portálu: https://portal.test/cenopripad?letaky=43"), text
 assert predmet == "Kontrolní data letáků X1 (Kontrolní sestava) — nový komentář"
 m = komentar("kontrolni", zadavatel=3, autor=3)   # žadatel komentuje svou
-assert set(m) == VIDI_VSE, sorted(m)
+assert set(m) == PRIJEMCI, sorted(m)
 m = komentar("finalni", zadavatel=1, autor=2)
-assert set(m) == {"fin_office@x.cz", "spravce@x.cz", "vse@x.cz", "autor@x.cz"}, sorted(m)
+assert set(m) == {"marketing@x.cz", "kazdy@x.cz", "autor@x.cz"}, sorted(m)
 
 # 5b) Přílohy obecně (2. kontrola Cenopřípadu): co se vejde do limitu, jde v příloze,
 #     větší jen zmínkou; server limit nehlásí → přiloží se vše.
@@ -172,10 +177,10 @@ async def _v_aplikaci():
     cp._letaky_notifikuj("L00042", "MO", 3, 350, "Jan Novák", 1, "kontrolni", pid=42)
     assert not odeslane and zvonek     # zvoneček hned, mail až na pozadí
     for _ in range(250):
-        if len(odeslane) == len(VIDI_VSE):
+        if len(odeslane) == len(PRIJEMCI):
             break
         await asyncio.sleep(0.02)
-    assert volano == [cp._letaky_export_xlsx] and set(odeslane) == VIDI_VSE, sorted(odeslane)
+    assert volano == [cp._letaky_export_xlsx] and set(odeslane) == PRIJEMCI, sorted(odeslane)
     assert all(v[2] for v in odeslane.values())
     _zvonek_jako_mail()
 
@@ -188,7 +193,7 @@ async def _v_aplikaci():
         cp._letaky_notifikuj_komentar, {"cislo": "X1", "druh": "kontrolni",
                                         "zadavatel_id": 3, "id": 43},
         2, "Petr Svoboda", "Cena nesedí.")
-    cekam = {"spravce@x.cz", "vse@x.cz", "zad_ctenar@x.cz", "zadatel@x.cz"}
+    cekam = {"kazdy@x.cz", "zadatel@x.cz"}
     for _ in range(250):
         if set(odeslane) == cekam:
             break
@@ -212,4 +217,47 @@ assert smi({"cenopripad_zadatel_letaky", "cenopripad_ctenar_letaky"}, cizi, 5)
 assert not smi({"cenopripad_office_letaky"}, {**cizi, "druh": "finalni"}, 5)
 assert smi({"cenopripad_office_letaky_final"}, {**cizi, "druh": "finalni"}, 5)
 assert not smi({"cenopripad_zadatel_letaky_final"}, {**cizi, "druh": "finalni"}, 5)
+# Označená: sdílí práva kontrolních; příjemce vidí jen svůj druh a jen čte.
+OZN = {cp.LETAKY_PRAVO_PRIJEMCE["oznacena"]}
+assert smi({"cenopripad_office_letaky"}, {**cizi, "druh": "oznacena"}, 5)
+assert smi({"cenopripad_zadatel_letaky"}, {**cizi, "druh": "oznacena", "zadavatel_id": 5}, 5)
+assert smi(OZN, {**cizi, "druh": "oznacena"}, 5)
+assert not smi(OZN, cizi, 5) and not smi(OZN, {**cizi, "druh": "finalni"}, 5)
+assert not cp._letaky_muze_nahrat(OZN, "oznacena") and not cp._letaky_office(OZN, "oznacena")
+assert cp._letaky_dostupne_druhy(OZN) == ["kontrolni"]
+assert cp._letaky_dostupne_druhy({cp.LETAKY_PRAVO_PRIJEMCE["finalni"]}) == ["finalni"]
+assert cp._letaky_dostupne_druhy({"vse"}) == ["kontrolni", "finalni"]
+# Práva příjemců musí existovat v intranet_prava (jinak je nejde přidělit).
+assert list(cp.LETAKY_PRAVO_PRIJEMCE) == list(cp.LETAKY_DRUHY)
+assert set(cp.LETAKY_PRAVO_PRIJEMCE.values()) <= set(intranet_prava.ZAKLADNI_PRAVA)
+
+
+# 8) Seznam záložky: staré sestavy bez druhu = kontrolní, označené ve stejné záložce.
+class _Db:
+    def cursor(self, dictionary=False):
+        return self
+
+    def execute(self, *a):
+        pass
+
+    def fetchall(self):
+        return [{"id": i, "druh": d, "zadavatel_id": z} for i, d, z in
+                ((1, None, 7), (2, "kontrolni", 5), (3, "oznacena", 7), (4, "finalni", 7))]
+
+    def close(self):
+        pass
+
+
+cp.intranet_data.get_db_connection = _Db
+
+
+def ids(prava, zalozka="kontrolni"):
+    return [p["id"] for p in cp._letaky_seznam(5, prava, zalozka)]
+
+
+assert ids({"cenopripad_office_letaky"}) == [1, 2, 3]
+assert ids({"cenopripad_zadatel_letaky"}) == [2]
+assert ids(OZN) == [3] and ids(OZN, "finalni") == []
+assert ids({"cenopripad_zadatel_letaky"} | OZN) == [2, 3]
+assert ids({"vse"}, "finalni") == [4]
 print("OK")

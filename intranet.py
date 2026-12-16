@@ -943,8 +943,7 @@ async def vykresli_kompletni_intranet(client: Client, aktivni_tab='prehled'):
         ma_vse or
         any(p in vsechna_prava for p in (
             'cenopripad_zadatel_nakup', 'cenopripad_zadatel_obchod',
-            'cenopripad_zadatel_letaky', 'cenopripad_office_letaky',
-            'cenopripad_ctenar_letaky', 'cenopripad_ctenar_nc',
+            'cenopripad_ctenar_nc',
             'cenopripad_office_nakup', 'cenopripad_office_obchod',
             'cenopripad_office_obchod_ovozel',
             'cenopripad_spravce_nakup', 'cenopripad_spravce',
@@ -956,6 +955,8 @@ async def vykresli_kompletni_intranet(client: Client, aktivni_tab='prehled'):
         any(p.startswith('cp_schval_odd_') for p in vsechna_prava) or
         # Leták – WebPortál: vlastní práva (zadavatel / správa / nákup po kódech)
         any(p.startswith('cenopripad_wp_') for p in vsechna_prava) or
+        # Kontrolní data letáků (žadatel / office / čtenář / příjemce, vč. finálních)
+        any(p.startswith('cenopripad_') and '_letaky' in p for p in vsechna_prava) or
         # Info NC3-ANC k vyjádření (záložka Kontrolních dat letáků)
         any(p.startswith('cenopripad_nc3info_') for p in vsechna_prava)
     )

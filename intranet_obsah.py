@@ -689,8 +689,6 @@ def vykresli_prehled(user_id, user_name, vsechna_prava):
         'vse' in vsechna_prava or
         any(p in vsechna_prava for p in (
             'cenopripad_zadatel_nakup', 'cenopripad_zadatel_obchod',
-            'cenopripad_zadatel_letaky', 'cenopripad_office_letaky',
-            'cenopripad_ctenar_letaky',
             'cenopripad_office_nakup', 'cenopripad_office_obchod',
             'cenopripad_office_obchod_ovozel',
             'cenopripad_spravce_nakup', 'cenopripad_spravce',
@@ -698,6 +696,7 @@ def vykresli_prehled(user_id, user_name, vsechna_prava):
             'cenopripad_zadatel_oprava', 'cenopripad_office_oprava',
             'cenopripad_spravce_oprava')) or
         any(p.startswith('cenopripad_wp_') for p in vsechna_prava) or  # Leták – WebPortál
+        any(p.startswith('cenopripad_') and '_letaky' in p for p in vsechna_prava) or  # Kontrolní data letáků
         any(p.startswith('cenopripad_nc3info_') for p in vsechna_prava)  # Info NC3-ANC
     ) and nastaveni.get('cenopripad_zapnuty', True)
     # Schůzky s vedoucími jsou dlaždice uvnitř Formulářů ASM → kdo má právo jen

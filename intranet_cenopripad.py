@@ -746,7 +746,7 @@ def inicializace_cenopripad_db():
                 cislo VARCHAR(20),
                 nazev VARCHAR(255),                     -- název případu (zadává žadatel)
                 kanal VARCHAR(4),                       -- VO / MO / SP
-                druh VARCHAR(10) DEFAULT 'kontrolni',   -- kontrolni / finalni (vlastní práva)
+                druh VARCHAR(10) DEFAULT 'kontrolni',   -- kontrolni / oznacena / finalni
                 zadavatel_id INT, zadavatel_jmeno VARCHAR(255),
                 datum_zadani DATETIME DEFAULT CURRENT_TIMESTAMP,
                 stav VARCHAR(20) DEFAULT 'odeslano',     -- odeslano / zpracovano
@@ -5465,7 +5465,15 @@ LETAKY_KANALY = {"VO": "Velkoobchod", "MO": "Maloobchod", "SP": "Svět potravin"
 
 # Druhy sestav. Zpracování i sloupce jsou stejné, liší se jen práva a seznam:
 # finální sestavy vidí POUZE uživatel s právy „…_letaky_final" (nebo správce).
-LETAKY_DRUHY = {"kontrolni": "Kontrolní sestava", "finalni": "Finální sestava"}
+# Označená sestava = kontrolní s jinými příjemci: stejná záložka, výpočty i práva
+# Žadatel/Office/Čtenář; typ se volí při nahrání vedle kanálu.
+LETAKY_DRUHY = {"kontrolni": "Kontrolní sestava", "oznacena": "Označená sestava",
+                "finalni": "Finální sestava"}
+# Kdo dostává e-mail + zvoneček o sestavě daného druhu (a vidí je ke čtení). Musí sedět
+# s intranet_prava.py.
+LETAKY_PRAVO_PRIJEMCE = {"kontrolni": "cenopripad_prijemce_letaky",
+                         "oznacena": "cenopripad_prijemce_letaky_oznacena",
+                         "finalni": "cenopripad_prijemce_letaky_final"}
 
 # Pravidla zvýraznění počítaných sloupců (dle podmíněného formátování „Označené sestavy").
 # Seznam (operátor, práh, barva); pořadí = priorita (první platné vyhraje, jako „zastavit
@@ -5683,7 +5691,12 @@ def _letaky_comp_bunky(r, druh):
 
 def _letaky_druh(v):
     """Normalizace druhu sestavy (staré sestavy bez hodnoty = kontrolní)."""
-    return "finalni" if v == "finalni" else "kontrolni"
+    return v if v in LETAKY_DRUHY else "kontrolni"
+
+
+def _letaky_zalozka(druh):
+    """Druh → záložka seznamu (označené sestavy jsou v záložce s kontrolními)."""
+    return "finalni" if druh == "finalni" else "kontrolni"
 
 
 def _letaky_sufix(druh):
@@ -5696,8 +5709,7 @@ def _letaky_pristup(p, druh=None):
     Bez `druh` = smí aspoň na jeden druh sestav nebo na záložku Info NC3-ANC."""
     if druh is None:
         return any(_letaky_pristup(p, d) for d in LETAKY_DRUHY) or _nc3info_pristup(p)
-    return (_letaky_muze_nahrat(p, druh)
-            or f"cenopripad_ctenar_letaky{_letaky_sufix(druh)}" in p)
+    return _letaky_muze_nahrat(p, druh) or _letaky_vidi_vse(p, druh)
 
 
 def _letaky_muze_nahrat(p, druh="kontrolni"):
@@ -5713,10 +5725,10 @@ def _letaky_office(p, druh="kontrolni"):
 
 
 def _letaky_vidi_vse(p, druh="kontrolni"):
-    """Vidí všechny sestavy daného druhu (ne jen své) — office, čtenář, správce."""
+    """Vidí všechny sestavy daného druhu (ne jen své) — office, čtenář, příjemce, správce."""
     s = _letaky_sufix(druh)
-    return _je_spravce(p) or any(f"cenopripad_{r}_letaky{s}" in p
-                                 for r in ("office", "ctenar"))
+    return (_je_spravce(p) or LETAKY_PRAVO_PRIJEMCE[_letaky_druh(druh)] in p
+            or any(f"cenopripad_{r}_letaky{s}" in p for r in ("office", "ctenar")))
 
 
 def _letaky_smi_detail(prava, pripad, user_id):
@@ -5732,8 +5744,9 @@ def _letaky_smi_detail(prava, pripad, user_id):
 
 
 def _letaky_dostupne_druhy(p):
-    """Druhy sestav, na které uživatel vidí (pořadí dle LETAKY_DRUHY)."""
-    return [d for d in LETAKY_DRUHY if _letaky_pristup(p, d)]
+    """Záložky sestav, na které uživatel vidí (pořadí dle LETAKY_DRUHY)."""
+    return list(dict.fromkeys(_letaky_zalozka(d) for d in LETAKY_DRUHY
+                              if _letaky_pristup(p, d)))
 
 
 # ── Info NC3-ANC k vyjádření (třetí záložka „Kontrolní data letáků") ──
@@ -5761,7 +5774,7 @@ def _nc3info_pise_vse(p):
 
 def _nc3info_vidi_vse(p):
     """Vidí řádky všech nákupčích: správa a kdo vidí všechny finální sestavy
-    (Office / Čtenář finální — ti jen čtou a exportují)."""
+    (Office / Čtenář / Příjemce finální — ti jen čtou a exportují)."""
     return _nc3info_pise_vse(p) or _letaky_vidi_vse(p, "finalni")
 
 
@@ -5953,21 +5966,16 @@ def _letaky_uloz(kanal, radky, pismena, raw, nazev, zadavatel_id, zadavatel_jmen
         conn.close()
 
 
-def _letaky_seznam(user_id, prava, druh="kontrolni"):
+def _letaky_seznam(user_id, prava, zalozka="kontrolni"):
+    """Sestavy záložky, které uživatel smí otevřít (kontrolní a označené mají různá práva)."""
     conn = intranet_data.get_db_connection()
     if not conn:
         return []
-    druh = _letaky_druh(druh)
     try:
         cur = conn.cursor(dictionary=True)
-        # IFNULL kvůli sestavám nahraným před zavedením druhu (= kontrolní).
-        if _letaky_vidi_vse(prava, druh):
-            cur.execute("SELECT * FROM letaky_pripady WHERE IFNULL(druh,'kontrolni')=%s "
-                        "ORDER BY id DESC", (druh,))
-        else:
-            cur.execute("SELECT * FROM letaky_pripady WHERE IFNULL(druh,'kontrolni')=%s "
-                        "AND zadavatel_id=%s ORDER BY id DESC", (druh, user_id))
-        r = cur.fetchall()
+        cur.execute("SELECT * FROM letaky_pripady ORDER BY id DESC")
+        r = [p for p in cur.fetchall() if _letaky_zalozka(p.get("druh")) == zalozka
+             and _letaky_smi_detail(prava, p, user_id)]
         cur.close()
         return r
     except Exception as e:
@@ -6153,8 +6161,8 @@ def _letaky_chat_pridej(pid, user_id, jmeno, zprava):
 
 
 def _letaky_notifikuj_komentar(pripad, autor_id, autor_jmeno, zprava):
-    """Po novém komentáři: zvoneček + e-mail s aktuální Označenou sestavou v příloze — bez
-    autora a žadatelů cizích sestav, se zadavatelem sestavy (viz `_letaky_emaily_prijemci`)."""
+    """Po novém komentáři: zvoneček + e-mail s aktuální sestavou v příloze — příjemcům
+    druhu a zadavateli sestavy, bez autora (viz `_letaky_emaily_prijemci`)."""
     try:
         cislo = pripad.get("cislo") or ""
         popis = (zprava or "").strip()
@@ -6174,19 +6182,11 @@ def _letaky_notifikuj_komentar(pripad, autor_id, autor_jmeno, zprava):
 
 def _letaky_emaily_prijemci(druh, autor_id, vlastnik_id=None):
     """Příjemci e-mailů o sestavě letáků daného druhu (nová sestava i komentář):
-    - Office / správce / admin a žadatel se čtenářem = kdo vidí VŠECHNY sestavy druhu
-      (`_letaky_vidi_vse`); čistý čtenář ne (jen prohlíží, maily nikdy nedostával),
+    - JEN držitelé práva „Příjemce" daného druhu — záměrně ne Office, správce ani admin,
+      rozesílka jde přesně podle toho, komu je právo přiděleno,
     - + `vlastnik_id` = zadavatel sestavy (i bez práv), u komentáře,
-    - BEZ autora (kdo sestavu nahrál / komentář napsal) a bez žadatelů cizích sestav
-      (ti ji stejně neotevřou — viz `_letaky_smi_detail`)."""
-    s = _letaky_sufix(druh)
-    vidi_vse = {e.strip().lower() for e in _emaily_s_pravy(
-        f"cenopripad_office_letaky{s}", f"cenopripad_ctenar_letaky{s}",
-        "cenopripad_spravce") if e}
-    emaily = [e for e in _emaily_s_pravy(f"cenopripad_office_letaky{s}",
-                                         f"cenopripad_zadatel_letaky{s}",
-                                         "cenopripad_spravce")
-              if e and e.strip().lower() in vidi_vse]
+    - BEZ autora (kdo sestavu nahrál / komentář napsal)."""
+    emaily = intranet_data.ziskej_emaily_s_pravem(LETAKY_PRAVO_PRIJEMCE[_letaky_druh(druh)])
     if vlastnik_id:
         emaily.append(_email_uzivatele(vlastnik_id))
     autor = (_email_uzivatele(autor_id) or "").strip().lower() if autor_id else ""
@@ -6199,24 +6199,9 @@ def _letaky_emaily_prijemci(druh, autor_id, vlastnik_id=None):
 
 
 def _letaky_zvonecek_prijemci(druh, autor_id, vlastnik_id=None):
-    """ID příjemců zvonečku — stejné pravidlo jako `_letaky_emaily_prijemci` (kdo vidí
-    všechny sestavy druhu + zadavatel sestavy, bez autora). Finální sestavy tak
-    „neprosáknou" k lidem bez práv Finální a žadatel nedostane cizí sestavy."""
-    s = _letaky_sufix(druh)
-
-    def _ids(*prava):
-        out = set()
-        for u in (intranet_data.ziskej_uzivatele_s_pravem(*prava, "vse") or {}):
-            try:
-                out.add(int(u))
-            except (TypeError, ValueError):
-                pass
-        return out
-
-    ids = (_ids(f"cenopripad_office_letaky{s}", f"cenopripad_zadatel_letaky{s}",
-                "cenopripad_spravce")
-           & _ids(f"cenopripad_office_letaky{s}", f"cenopripad_ctenar_letaky{s}",
-                  "cenopripad_spravce"))
+    """ID příjemců zvonečku — stejné pravidlo jako `_letaky_emaily_prijemci`."""
+    ids = {int(u) for u in intranet_data.ziskej_uzivatele_s_pravem(
+        LETAKY_PRAVO_PRIJEMCE[_letaky_druh(druh)])}
     if str(vlastnik_id or "").isdigit():
         ids.add(int(vlastnik_id))
     if str(autor_id or "").isdigit():   # autor až po vlastníkovi (komentuje svou sestavu)
@@ -6230,14 +6215,14 @@ def _letaky_odkaz(pid):
 
 
 def _letaky_posli_se_sestavou_sync(predmet, text, odkaz, prijemci, export=None):
-    """Odeslání mailu s Označenou sestavou v příloze (`export` = (bajty | None,
+    """Odeslání mailu se sestavou v příloze (`export` = (bajty | None,
     název | chyba) z `_letaky_export_xlsx`). Nad limit SMTP serveru (SIZE) nebo při
     chybě exportu odejde bez přílohy se zmínkou, ať si ji stáhnou v portálu (Export)."""
     data, nazev = export or (None, "export neproběhl")
     if not data:
         print(f"[letaky] příloha k e-mailu: {nazev}")
         _posli_emaily_sync(prijemci, predmet, text, odkaz,
-                           nepripojene=["Označená sestava (tlačítko Export)"])
+                           nepripojene=["Sestava (tlačítko Export)"])
         return
     _posli_emaily_sync(prijemci, predmet, text, odkaz, [(nazev, data)])
 
@@ -6254,7 +6239,7 @@ async def _letaky_posli_se_sestavou(pid, predmet, text, odkaz, prijemci):
 
 
 def _letaky_odesli_se_sestavou(pid, predmet, text, prijemci):
-    """E-mail s odkazem na detail sestavy a Označenou sestavou (.xlsx) v příloze.
+    """E-mail s odkazem na detail sestavy a sestavou (.xlsx) v příloze.
     V aplikaci na pozadí (nahrání ani komentář nečeká na export a SMTP); export vždy
     přes `run.cpu_bound` jako tlačítko Export, i když se volá z pracovního vlákna."""
     if not prijemci:
@@ -6286,9 +6271,9 @@ def _letaky_odesli_se_sestavou(pid, predmet, text, prijemci):
 
 def _letaky_notifikuj(cislo, kanal, chyb, pocet, zadavatel_jmeno, zadavatel_id,
                       druh="kontrolni", pid=None):
-    """Zvoneček + e-mail s odkazem na sestavu a Označenou sestavou v příloze — oboje
-    stejným lidem: kdo vidí všechny sestavy druhu, bez zadavatele (viz
-    `_letaky_zvonecek_prijemci` / `_letaky_emaily_prijemci`)."""
+    """Zvoneček + e-mail s odkazem na sestavu a sestavou v příloze — oboje stejným lidem:
+    příjemcům druhu bez zadavatele (viz `_letaky_zvonecek_prijemci` /
+    `_letaky_emaily_prijemci`)."""
     try:
         druh = _letaky_druh(druh)
         text = (f"📰 Nová {LETAKY_DRUHY[druh].lower()} letáků {cislo} "
@@ -6463,7 +6448,7 @@ def _letaky_export_xlsx(pid):
 
     buf = io.BytesIO()
     wb.save(buf)
-    nazev = f"Oznacena_sestava_{p.get('cislo') or pid}.xlsx"
+    nazev = f"{druh.capitalize()}_sestava_{p.get('cislo') or pid}.xlsx"
     return buf.getvalue(), nazev
 
 
@@ -6907,7 +6892,8 @@ def _letaky_view(user_id, user_name, prava):
     if _letaky_muze_nahrat(prava, druh):
         drzeny = {"raw": None, "name": "", "kanal": "VO"}
         with ui.card().classes("w-full max-w-3xl p-5 rounded-2xl shadow-lg mb-4"):
-            ui.label(f"Nahrát novou sestavu — {LETAKY_DRUHY[druh]}") \
+            ui.label("Nahrát novou sestavu"
+                     + (f" — {LETAKY_DRUHY[druh]}" if druh == "finalni" else "")) \
                 .classes("text-lg font-bold text-gray-800")
             ui.label("Vyberte kanál a nahrajte „dohody-karty_v_akci“ (.xls/.xlsx). "
                      "Sestava se vyhodnotí (K2 + počítaná pole) a uloží se stavem „Odesláno“.") \
@@ -6917,6 +6903,12 @@ def _letaky_view(user_id, user_name, prava):
                     .props("outlined dense").classes("flex-1 min-w-64")
                 kanal_sel = ui.select(LETAKY_KANALY, value="VO", label="Kanál") \
                     .props("outlined dense").classes("min-w-56")
+                # Typ určuje, komu sestava přijde. Výchozí = kontrolní (užší okruh lidí).
+                typ_sel = ui.select({d: n for d, n in LETAKY_DRUHY.items()
+                                     if _letaky_zalozka(d) == druh},
+                                    value=druh, label="Typ sestavy") \
+                    .props("outlined dense").classes("min-w-48")
+                typ_sel.set_visibility(druh != "finalni")
 
             async def _on_up(e):
                 up_spin.set_visibility(False)  # přenos na server dokončen
@@ -6982,6 +6974,7 @@ def _letaky_view(user_id, user_name, prava):
                     ui.notify("Vyberte soubor.", type="warning")
                     return
                 kanal = kanal_sel.value or "VO"
+                typ = typ_sel.value
                 btn.set_enabled(False)
                 spin.set_visibility(True)
                 try:
@@ -6995,7 +6988,7 @@ def _letaky_view(user_id, user_name, prava):
                     return
                 pid, cislo = await asyncio.to_thread(
                     _letaky_uloz, kanal, radky, pismena, drzeny["raw"], drzeny["name"],
-                    user_id, user_name, nazev_pripadu, druh)
+                    user_id, user_name, nazev_pripadu, typ)
                 if not pid:
                     ui.notify(f"Uložení selhalo: {cislo}", type="negative")
                     btn.set_enabled(True)
@@ -7003,9 +6996,9 @@ def _letaky_view(user_id, user_name, prava):
                 chyb = sum(1 for r in radky if r["k2_chyba"])
                 intranet_logger.log_activity(
                     user_name, "Cenopřípad",
-                    f"Letáky: nová sestava {cislo} ({LETAKY_DRUHY[druh]}, {kanal}), "
+                    f"Letáky: nová sestava {cislo} ({LETAKY_DRUHY[typ]}, {kanal}), "
                     f"{chyb} chyb K2")
-                _letaky_notifikuj(cislo, kanal, chyb, len(radky), user_name, user_id, druh,
+                _letaky_notifikuj(cislo, kanal, chyb, len(radky), user_name, user_id, typ,
                                   pid=pid)
                 ui.notify(f"Sestava {cislo} nahrána — {len(radky)} řádků, {chyb} chyb K2.",
                           type="positive", position="top")
@@ -7037,6 +7030,9 @@ def _letaky_view(user_id, user_name, prava):
                         ui.label(p.get("nazev")).classes("font-medium text-gray-700")
                     ui.label(LETAKY_KANALY.get(p.get("kanal"), p.get("kanal") or "")) \
                         .classes("text-sm px-2 py-0.5 rounded bg-gray-100 text-gray-700")
+                    if druh != "finalni":
+                        ui.label(LETAKY_DRUHY[_letaky_druh(p.get("druh"))]) \
+                            .classes("text-sm px-2 py-0.5 rounded bg-gray-100 text-gray-700")
                     ui.label(stav_txt).classes("text-sm font-medium")
                     ui.space()
                     ui.label(f"{p.get('pocet_radku', 0)} řádků").classes("text-sm text-gray-500")
@@ -7095,7 +7091,7 @@ def _letaky_detail(pid, user_id, user_name, prava):
                 ui.notify(f"Export selhal: {nazev}", type="negative")
                 return
             ui.download(data, nazev)
-        ui.button("Export (Označená sestava)", icon="file_download", on_click=_export) \
+        ui.button(f"Export ({LETAKY_DRUHY[druh]})", icon="file_download", on_click=_export) \
             .props("outline no-caps").classes("text-emerald-700 font-semibold rounded-lg")
 
         if p.get("stav") != "zpracovano" and _letaky_office(prava, druh):
@@ -7256,10 +7252,10 @@ def _letaky_detail(pid, user_id, user_name, prava):
                 f"{k} ({pismena[k]})" if pismena.get(k) else k for k in nula_fieldy.values())
             # Finální sestava hlídá i zápornou cenu, proto obecnější popisky.
             _opt_nula = ({"vse": "Nuly: vše", "ok": "Nuly: bez nuly", "bad": "Nuly: jen nulové"}
-                         if druh == "kontrolni" else
+                         if druh != "finalni" else
                          {"vse": "Vadné ceny: vše", "ok": "Vadné ceny: bez vady",
                           "bad": "Vadné ceny: jen vadné"})
-            _tip = ("Nulová hodnota ve sloupci: " if druh == "kontrolni"
+            _tip = ("Nulová hodnota ve sloupci: " if druh != "finalni"
                     else "Nulová nebo záporná hodnota ve sloupci: ")
             ui.select(_opt_nula, value="vse", on_change=lambda e: _set("nula", e.value)) \
                 .props("outlined dense").classes("min-w-44") \
