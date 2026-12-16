@@ -19,7 +19,7 @@ Práva (intranet_prava.ZALISTOVACI_ROLE):
                        s právem Vedoucí nákupu vidí všechny zkratky
   Komise – Import    … nevidí nic, jen nahrává soubor
 
-Mimořádná komise (spodní část přehledu) = ručně založený případ: datum vytvoření
+Mimořádný Listing (spodní část přehledu) = ručně založený případ: datum vytvoření
 a položky (kód, název), u každé se značí Zpracováno Ano/Ne. Vlastní práva:
   Zadavatel … zakládá a vidí; Office … vidí, mění Zpracováno, dostane oznámení;
   Čtenář    … jen vidí, oznámení má v kopii. Komise – Správce smí vše.
@@ -1566,7 +1566,7 @@ async def _prehled_ui(pr, otevri):
                     .classes('text-xs text-gray-400')
 
 
-# ======================================================= MIMOŘÁDNÁ KOMISE ==
+# ======================================================= MIMOŘÁDNÝ LISTING ==
 def _mim_polozka(kod, nazev, k2):
     """Hodnoty okének → (kód, název, K2, chyba kódu, chyba názvu); úplně prázdný řádek → None. K2 je nepovinné."""
     kod, nazev, k2 = (re.sub(r'\s+', ' ', h or '').strip() for h in (kod, nazev, k2))
@@ -1585,7 +1585,7 @@ def _mim_nacti(sql, par=()) -> list:
             cur.execute(sql, par)
             return cur.fetchall()
     except Exception as e:
-        print(f'[zalistovaci] Chyba načtení mimořádné komise: {e}')
+        print(f'[zalistovaci] Chyba načtení Mimořádného Listingu: {e}')
         return []
 
 
@@ -1615,7 +1615,7 @@ def _mim_vytvor(polozky, user_name) -> bool:
             conn.commit()
         return True
     except Exception as e:
-        print(f'[zalistovaci] Chyba založení mimořádné komise: {e}')
+        print(f'[zalistovaci] Chyba založení Mimořádného Listingu: {e}')
         return False
 
 
@@ -1631,7 +1631,7 @@ def _mim_zapis(*prikazy) -> bool:
             conn.commit()
         return True
     except Exception as e:
-        print(f'[zalistovaci] Chyba zápisu mimořádné komise: {e}')
+        print(f'[zalistovaci] Chyba zápisu Mimořádného Listingu: {e}')
         return False
 
 
@@ -1650,24 +1650,24 @@ def _mim_oznam(polozky, user_name):
     import intranet_notifikace
     office = intranet_data.ziskej_emaily_s_pravem('zalistovaci_mim_office')
     kopie = [e for e in intranet_data.ziskej_emaily_s_pravem('zalistovaci_mim_ctenar') if e not in office]
-    predmet = 'Zalistovací komise – založen mimořádný listing'
+    predmet = 'Zalistovací komise – založen Mimořádný Listing'
     for uid in intranet_data.ziskej_uzivatele_s_pravem('zalistovaci_mim_office', 'zalistovaci_mim_ctenar'):
         intranet_notifikace.pridej(uid, f'{predmet} ({user_name}, položek: {len(polozky)})')
     odkaz = f'\n\nOdkaz: {intranet_data.APP_URL}' if getattr(intranet_data, 'APP_URL', '') else ''
     seznam = '\n'.join(f'{kod} {nazev}' + (f' – K2: {k2}' if k2 else '') for kod, nazev, k2 in polozky)
     ok, duvod = intranet_emaily.odesli_email_z_uctu(
         intranet_data.nacti_smtp(), office, predmet,
-        f'Dobrý den,\n\n{user_name} založil(a) mimořádný listing. Prosíme o zpracování položek:\n\n{seznam}\n\n'
-        f'Najdete je v sekci „Zalistovací komise", dole v části „Mimořádná komise".{odkaz}\n\n'
+        f'Dobrý den,\n\n{user_name} založil(a) Mimořádný Listing. Prosíme o zpracování položek:\n\n{seznam}\n\n'
+        f'Najdete je v sekci „Zalistovací komise", dole v části „Mimořádný Listing".{odkaz}\n\n'
         'S pozdravem\nMoje JIPka', kopie=kopie)
-    intranet_logger.log_activity(user_name, NAZEV, 'Oznámení o mimořádné komisi: '
+    intranet_logger.log_activity(user_name, NAZEV, 'Oznámení o Mimořádném Listingu: '
                                  + (f'odesláno {len(office)}, v kopii {len(kopie)}' if ok else 'neodesláno')
                                  + (f' – {duvod}' if duvod else ''))
 
 
 def _mim_zaloz_dialog(user_name, po_zalozeni):
     with ui.dialog() as dlg, ui.card().classes('w-[580px] max-w-full gap-3'):
-        ui.label('Mimořádná komise').classes('text-lg font-bold')
+        ui.label('Mimořádný Listing').classes('text-lg font-bold')
         seznam = ui.column().classes('w-full gap-2')
         okenka = []
 
@@ -1697,12 +1697,12 @@ def _mim_zaloz_dialog(user_name, po_zalozeni):
             btn.disable()   # dvojklik by založil a rozeslal komisi dvakrát
             if not await asyncio.to_thread(_mim_vytvor, polozky, user_name):
                 btn.enable()
-                ui.notify('Mimořádnou komisi se nepodařilo uložit.', type='negative')
+                ui.notify('Mimořádný Listing se nepodařilo uložit.', type='negative')
                 return
-            intranet_logger.log_activity(user_name, NAZEV, f'Založena mimořádná komise, položek: {len(polozky)}')
+            intranet_logger.log_activity(user_name, NAZEV, f'Založen Mimořádný Listing, položek: {len(polozky)}')
             background_tasks.create(asyncio.to_thread(_mim_oznam, polozky, user_name),
                                     name='zalistovaci-mimoradna')
-            ui.notify('Mimořádná komise založena.', type='positive')
+            ui.notify('Mimořádný Listing založen.', type='positive')
             dlg.close()
             po_zalozeni()
 
@@ -1716,17 +1716,17 @@ async def _mim_prehled_ui(pr, user_name, otevri, obnov):
     data = await asyncio.to_thread(_mim_prehled)
     ui.separator().classes('my-6')
     with ui.row().classes('w-full items-center gap-3 mb-3'):
-        ui.label('Mimořádná komise').classes('text-xl font-bold text-gray-800')
+        ui.label('Mimořádný Listing').classes('text-xl font-bold text-gray-800')
         if pr['mim_zadava']:
             ui.button(icon='add', on_click=lambda: _mim_zaloz_dialog(user_name, obnov)) \
-                .props('round dense unelevated color=primary aria-label="Založit mimořádnou komisi"') \
-                .tooltip('Založit mimořádnou komisi')
+                .props('round dense unelevated color=primary aria-label="Založit Mimořádný Listing"') \
+                .tooltip('Založit Mimořádný Listing')
     if not data:
-        ui.label('Zatím nebyla založena žádná mimořádná komise.').classes('text-sm text-gray-400')
+        ui.label('Zatím nebyl založen žádný Mimořádný Listing.').classes('text-sm text-gray-400')
     with ui.element('div').classes('w-full grid gap-4') \
             .style('grid-template-columns: repeat(auto-fill, minmax(290px, 1fr))'):
         for k in data:
-            with _dlazdice(k['vytvoreno'], 'Mimořádná komise', lambda kid=k['id']: otevri(kid)):
+            with _dlazdice(k['vytvoreno'], 'Mimořádný Listing', lambda kid=k['id']: otevri(kid)):
                 _postup('Položky', 'zpracováno', int(k['hotovo']), k['n'])
                 ui.label(f"Zadal(a) {k['vytvoril'] or '—'} · {_kdy(k['vytvoreno'])}") \
                     .classes('text-xs text-gray-400')
@@ -1738,23 +1738,23 @@ async def _mim_detail_ui(komise_id, pr, user_name, zpet, obnov):
         ui.button(icon='arrow_back', on_click=zpet).props('flat round dense color=primary') \
             .tooltip('Zpět na přehled')
         if not polozky:
-            ui.label('Mimořádná komise už neexistuje nebo ji nejde načíst.').classes('text-lg text-gray-500')
+            ui.label('Mimořádný Listing už neexistuje nebo ho nejde načíst.').classes('text-lg text-gray-500')
             return
-        ui.label(f"Mimořádná komise {_datum_txt(polozky[0]['vytvoreno'])}") \
+        ui.label(f"Mimořádný Listing {_datum_txt(polozky[0]['vytvoreno'])}") \
             .classes('text-xl font-bold text-gray-800')
         if pr['admin']:
             ui.button(icon='delete_forever', on_click=lambda: _potvrd_smazani(
-                f"mimořádnou komisi z {_kdy(polozky[0]['vytvoreno'])}",
-                'Smažou se i všechny její položky. Nevratné.',
+                f"Mimořádný Listing z {_kdy(polozky[0]['vytvoreno'])}",
+                'Smažou se i všechny jeho položky. Nevratné.',
                 lambda: _mim_smaz(komise_id), user_name, zpet)) \
-                .props('flat round dense color=negative').tooltip('Smazat mimořádnou komisi')
+                .props('flat round dense color=negative').tooltip('Smazat Mimořádný Listing')
     ui.label(f"Zadal(a) {polozky[0]['vytvoril'] or '—'} · {_kdy(polozky[0]['vytvoreno'])} · "
              f"zpracováno {sum(p['zpracovano'] for p in polozky)} / {len(polozky)}") \
         .classes('text-sm text-gray-500 mb-3')
 
     async def _zmen(p, ano):
         if await asyncio.to_thread(_mim_zpracuj, p['id'], ano):
-            intranet_logger.log_activity(user_name, NAZEV, f"Mimořádná komise: {p['kod']} {p['nazev']} – "
+            intranet_logger.log_activity(user_name, NAZEV, f"Mimořádný Listing: {p['kod']} {p['nazev']} – "
                                                            f"zpracováno {'Ano' if ano else 'Ne'}")
         else:
             ui.notify('Změnu se nepodařilo uložit.', type='negative')

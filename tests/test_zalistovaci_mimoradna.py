@@ -1,4 +1,4 @@
-"""Samokontrola Mimořádné komise bez DB/SMTP (rozbor vstupu, práva, e-mail s kopií).
+"""Samokontrola Mimořádného Listingu bez DB/SMTP (rozbor vstupu, práva, e-mail s kopií).
 Spuštění z kořene repa: .venv/bin/python tests/test_zalistovaci_mimoradna.py"""
 import os
 import sqlite3
