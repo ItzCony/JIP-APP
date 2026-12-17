@@ -3,9 +3,10 @@ formulář k založení dodavatele a knihovna všech případů (jen ke čtení,
 
 Proces: nákupčí vyplní smlouvu → ke schválení správci → správce opraví / vrátí /
 schválí → nákupčí stáhne Word/PDF, nechá podepsat a nahraje podepsanou smlouvu.
-Pak založí formulář: vybere svou kompletní smlouvu, údaje ze smlouvy se převezmou
-(jen ke čtení) → stejné schvalování → správce schválením odešle formulář +
-podepsanou smlouvu e-mailem všem s právem „Příjemce – nastavení dodavatele".
+Pak založí formulář: vybere svou schválenou smlouvu, údaje ze smlouvy se převezmou
+(jen ke čtení) → stejné schvalování → správce schválením odešle formulář (a podepsanou
+smlouvu, pokud už je) e-mailem všem s právem „Příjemce – nastavení dodavatele".
+Na podepsanou smlouvu se nečeká: nahraje-li se později, odejde příjemcům dodatečně.
 
 Mimořádná smlouva nemá šablonu: nákupčí zadá údaje dodavatele, důvod a nahraje PDF návrhu.
 
@@ -42,13 +43,13 @@ MAX_PRILOHA = 10 * 1024 * 1024   # jde i jako příloha e-mailu (base64 +33 %)
 PRIPONY_PODPIS = ('.pdf', '.docx', '.doc', '.jpg', '.jpeg', '.png')
 PRIPONY_PDF = ('.pdf',)   # mimořádná smlouva: návrh i podepsaná jen PDF
 
-PRAVO_CTENAR, PRAVO_NAKUPCI, PRAVO_SPRAVCE, PRAVO_PRIJEMCE = (
-    'dodavatel_ctenar', 'dodavatel_nakupci', 'dodavatel_spravce', 'dodavatel_prijemce')
+PRAVO_CTENAR, PRAVO_NAKUPCI, PRAVO_SPRAVCE, PRAVO_PRIJEMCE, PRAVO_PODPISY = (
+    'dodavatel_ctenar', 'dodavatel_nakupci', 'dodavatel_spravce', 'dodavatel_prijemce', 'dodavatel_podpisy')
 
 DRUHY = {
     'jednoducha': 'Rámcová smlouva o dodávkách zboží – jednoduchá',
     'zakladni':   'Rámcová smlouva o dodávkách zboží – základní',
-    'ostatni':    'Mimořádná smlouva dodavatele',
+    'ostatni':    'Mimořádná smlouva (jen k uložení)',
     'formular':   'Založit dodavatele',
 }
 DLAZDICE = {'jednoducha': ('📄', 'Rámcová smlouva – jednoduchá'), 'zakladni': ('📑', 'Rámcová smlouva – základní'),
@@ -97,7 +98,7 @@ POLE_SMLOUVY = {
         ('zdrazeni', 'Oznámení zdražení (kalendářních dnů předem)', '90'),
         ('zlevneni', 'Oznámení zlevnění (kalendářních dnů předem)', '3'),
     ] + _PODPIS,
-    'ostatni': _STRANA + _PODPIS[-2:] + [('duvod', 'Důvod smlouvy', '')],
+    'ostatni': _STRANA + [('duvod', 'Důvod smlouvy', '')],
 }
 # Výchozí hodnoty polí základní smlouvy = text, který je v šabloně předvyplněný.
 VYCHOZI_ZAKLADNI = {'dodani': 'dvou (2)', 'spotreba': '80% (osmdesát procent)',
@@ -117,14 +118,16 @@ MAPA_WORD = {
                           'zdrazeni', 'zlevneni'] + _PATA + [None] * 4 + _POD,
 }
 
-# Pole složená z údajů smlouvy: klíč → (hodnota, popisek).
+# Pole složená z údajů smlouvy: klíč → (hodnota, popisek, z čeho se skládá).
 _ODVOZENE = {
-    'sidlo': (_SIDLO, 'Sídlo – ulice, PSČ, město'),
+    'sidlo': (_SIDLO, 'Sídlo – ulice, PSČ, město', ('ulice', 'psc', 'mesto')),
     # smlouvy mají „vedeném Krajským soudem", přílohy „vedeném u Krajského soudu"
-    'soud_2p': (lambda d: re.sub(r'ým\b', 'ého', d.get('soud') or ''), 'Obchodní rejstřík vedený u … soudu'),
+    'soud_2p': (lambda d: re.sub(r'ým\b', 'ého', d.get('soud') or ''), 'Obchodní rejstřík vedený u … soudu',
+                ('soud',)),
     'rejstrik': (lambda d: f'{d["soud"]} soudem v {d["soud_mesto"]}' if d.get('soud') and d.get('soud_mesto') else '',
-                 'Obchodní rejstřík vedený … soudem v …'),
-    'spisovka': (lambda d: ' '.join(x for x in (d.get('oddil'), d.get('vlozka')) if x), 'Oddíl a vložka'),
+                 'Obchodní rejstřík vedený … soudem v …', ('soud', 'soud_mesto')),
+    'spisovka': (lambda d: ' '.join(x for x in (d.get('oddil'), d.get('vlozka')) if x), 'Oddíl a vložka',
+                 ('oddil', 'vlozka')),
 }
 
 # Další přílohy základní smlouvy (tlačítko +); klíč = soubor šablony v sablony_dodavatel/.
@@ -155,7 +158,7 @@ for _t, _pole_t in POLE_PRILOH.items():     # hlavička a podpis se berou ze sml
     MAPA_WORD[_t] = (_hlava + _k + [None] * 3 + _POD if _t == 'priloha4' else
                      ['dodatek'] * ('dodatek' in _k) + ['smlouva_dne'] + _hlava + _k[1:18] + [None] * 4 + _POD)
 
-# Dokumenty sekce „ostatní" (tlačítko +) – stejný princip. Položky jdou v pořadí polí ve Wordu: text = údaj smlouvy
+# Dokumenty sekce „ostatní" = samostatné druhy smluv se šablonou jako základní smlouva. Položky jdou v pořadí polí ve Wordu: text = údaj smlouvy
 # nebo už uvedené pole, None = ručně při podpisu, trojice = vlastní pole dokumentu (klíč, popisek, nápověda).
 _FIRMA = ['firma', 'ico', 'dic', 'sidlo']
 _EKOKOM = ('ekokom', 'Identifikační číslo EKO-KOM (bez EK-)', '')
@@ -228,20 +231,24 @@ DOKUMENTY = {
         None, 'firma', None, None, 'podpis_jmeno', 'podpis_funkce']),
 }
 # Hodnoty předvyplněné v původním Wordu; vymazané pole zůstane v dokumentu prázdné.
-VYCHOZI_PRILOH = {'plus_jip': {
+VYCHOZI = {'zakladni': VYCHOZI_ZAKLADNI, 'plus_jip': {
     'odmitnuti': '24', 'vady': '24', 'inspekce': '24', 'reklamace': '14', 'pokuta_cena': '200', 'pokuta_naprava': '200',
     'naprava': '2', 'pokuta_letak': '5.000', 'pokuta_neletak': '200', 'neletak_dnu': '2', 'pokuta_rozsah': '5',
     'pokuta_rozsah_dalsi': '5', 'pokuta_ean': '500'}}
 # Dokumenty s tabulkou sortimentu na konci → počet řádků v šabloně (delší seznam si řádky přidá).
 RADKU_SORTIMENTU = {'ppwr_privatky': 23, 'obaly_nepotraviny': 18}
-NABIDKA = {'zakladni': list(PRILOHY), 'ostatni': list(DOKUMENTY)}      # co tlačítko + nabízí
+NABIDKA = list(PRILOHY)      # co nabízí tlačítko + u základní smlouvy
+DRUHY_OSTATNI = ['ostatni', *DOKUMENTY]      # co jde založit v sekci „ostatní"
+NAZVY = {d: nazev for d, (_, nazev) in DLAZDICE.items()} | {'ostatni': 'Mimořádná (jen k uložení)'}     # sloupec Druh
 for _t, (_nazev_t, _polozky) in DOKUMENTY.items():
-    PRILOHY[_t] = _nazev_t
+    DRUHY[_t] = NAZVY[_t] = PRILOHY[_t] = _nazev_t      # PRILOHY: dřív šly dokumenty přidat k mimořádné smlouvě
     POLE_PRILOH[_t] = [x for x in _polozky if isinstance(x, tuple)] + [
         ('sortiment', 'Sortiment privátní značky', 'Řádek na výrobek: zákaznický kód, kód dodavatele, název, styk '
          's potravinami ano/ne. Jde vložit z Excelu, jinak oddělte středníkem.')] * (_t in RADKU_SORTIMENTU)
-    POLE_SMLOUVY[_t] = _STRANA + POLE_PRILOH[_t] + _PODPIS
     MAPA_WORD[_t] = [x[0] if isinstance(x, tuple) else x for x in _polozky]
+    _vstupy = {v for k in MAPA_WORD[_t] for v in (_ODVOZENE[k][2] if k in _ODVOZENE else (k,))}
+    POLE_SMLOUVY[_t] = ([x for x in _STRANA if x[0] in _vstupy] + POLE_PRILOH[_t]      # jen pole, která v dokumentu jsou
+                        + [x for x in _PODPIS if x[0] in _vstupy])
 
 
 def _sortiment(data: dict) -> list[list[str]]:
@@ -355,7 +362,7 @@ def prevzate_ze_smlouvy(druh: str, s: dict, p3: dict | None = None) -> dict:
     v = {k: s.get(k, '') for k in ('firma', 'ulice', 'psc', 'mesto', 'ico', 'dic')}
     # z přílohy č. 3 jen vyplněné hodnoty – prázdné zůstanou ve formuláři k vyplnění
     v.update({k: p3[k] for k in ('ucet', 'objednavky_email') if (p3 or {}).get(k)})
-    if druh == 'ostatni':        # mimořádná smlouva nemá obchodní podmínky → ve formuláři se vyplní
+    if druh in DRUHY_OSTATNI:    # mimořádná smlouva nemá obchodní podmínky → ve formuláři se vyplní
         return v | {'smlouva': 'mimořádná'}
     # smlouva má počty slovy i číslem, do formuláře jde jen číslo
     v.update({k: _jen_cislo(s.get(k, '')) for k in ('spotreba', 'splatnost', 'zdrazeni')})
@@ -426,13 +433,11 @@ def vypln_word(sablona: bytes, hodnoty: list, navic: int = 0) -> bytes:
     return out.getvalue()
 
 
-def smlouva_docx(druh: str, data: dict, p3: dict | None = None) -> bytes:
-    """Vyplněná smlouva; s vyplněnou přílohou č. 3 je ta na konci na samostatné stránce."""
+def smlouva_docx(druh: str, data: dict) -> bytes:
     with open(os.path.join(SABLONY_DIR, f'{druh}.docx'), 'rb') as f:
         sablona = f.read()
     mapa, navic = _mapa(druh, data)
-    docx = vypln_word(sablona, [hodnota_nahledu(k, data) if k else None for k in mapa], navic)
-    return _pridej_prilohu3(docx, data.get('firma', ''), p3) if p3_vyplnena(p3) else docx
+    return vypln_word(sablona, [hodnota_nahledu(k, data) if k else None for k in mapa], navic)
 
 
 def _docx_na_pdf(docx: bytes) -> bytes:
@@ -445,8 +450,24 @@ def _docx_na_pdf(docx: bytes) -> bytes:
             return f.read()
 
 
-def smlouva_pdf(druh: str, data: dict, p3: dict | None = None) -> bytes:
-    return _docx_na_pdf(smlouva_docx(druh, data, p3))
+def smlouva_pdf(druh: str, data: dict) -> bytes:
+    return _docx_na_pdf(smlouva_docx(druh, data))
+
+
+def smlouva_vse_zip(druh: str, data: dict, p3: dict | None = None) -> bytes:
+    """ZIP, co dokument, to samostatné PDF: smlouva, vyplněná příloha č. 3 a další přílohy."""
+    soubory = [(DLAZDICE[druh][1], smlouva_pdf(druh, data))]
+    if p3_vyplnena(p3):
+        soubory.append(('Příloha č. 3 – kontaktní údaje prodávajícího', priloha3_pdf(data.get('firma', ''), p3)))
+    for pr in sorted(data.get('prilohy') or [], key=lambda x: x['typ']):
+        soubory.append((PRILOHY[pr['typ']], smlouva_pdf(pr['typ'], data | pr['data'])))
+    out, pouzite = io.BytesIO(), []
+    with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as z:
+        for nazev, pdf in soubory:
+            pouzite.append(nazev)
+            n = pouzite.count(nazev)        # stejná příloha přidaná dvakrát
+            z.writestr(f'{nazev} ({n}).pdf' if n > 1 else f'{nazev}.pdf', pdf)
+    return out.getvalue()
 
 
 # ─── Příloha č. 3 – kontaktní údaje prodávajícího ─────────────────────────────
@@ -525,7 +546,7 @@ def _w_tbl(radky: str, sloupce: tuple, ramecek: bool) -> str:
            f'<w:tblGrid>{mrizka}</w:tblGrid>{radky}</w:tbl>'
 
 
-def _priloha3_xml(firma: str, p3: dict, zlom: bool) -> str:
+def _priloha3_xml(firma: str, p3: dict) -> str:
     """Příloha jako WordprocessingML: hlavička JIP (logo, firma, adresa), nadpis, tabulka údajů."""
     logo = (f'<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0">'
             f'<wp:extent cx="{_LOGO_CX}" cy="{_LOGO_CY}"/><wp:docPr id="7301" name="Logo JIP"/>'
@@ -544,8 +565,6 @@ def _priloha3_xml(firma: str, p3: dict, zlom: bool) -> str:
                            + _w_tc(_w_p(_w_run(hodnota or '', 10)), 62) + '</w:tr>'
                            for popis, hodnota in radky_prilohy3(firma, p3)), (38, 62), True)
     return (f'<w:body {_NS_DOCX}>'
-            # zlom stránky v (téměř neviditelném) odstavci – tabulka sama zlom mít nemůže
-            + (_w_p(navic='<w:pageBreakBefore/>') if zlom else '')
             + hlavicka
             + _w_p(navic=f'<w:pBdr><w:bottom w:val="single" w:sz="12" w:space="1" w:color="{_JIP_MODRA}"/></w:pBdr>',
                    po=480)
@@ -554,13 +573,13 @@ def _priloha3_xml(firma: str, p3: dict, zlom: bool) -> str:
             + udaje + _w_p() + '</w:body>')
 
 
-def _pridej_prilohu3(docx: bytes, firma: str, p3: dict, zlom: bool = True) -> bytes:
+def _pridej_prilohu3(docx: bytes, firma: str, p3: dict) -> bytes:
     """Přidá přílohu č. 3 (i s logem JIP) na konec .docx."""
     zin = zipfile.ZipFile(io.BytesIO(docx))
     root = etree.fromstring(zin.read('word/document.xml'))
     body = root.find(_W + 'body')
     konec = body.find(_W + 'sectPr')                # vlastnosti stránky musí zůstat poslední
-    for el in list(etree.fromstring(_priloha3_xml(firma, p3, zlom))):
+    for el in list(etree.fromstring(_priloha3_xml(firma, p3))):
         if konec is not None:
             konec.addprevious(el)
         else:
@@ -590,7 +609,7 @@ def priloha3_docx(firma: str, p3: dict) -> bytes:
     with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as z:
         for jmeno, obsah in _DOCX_KOSTRA.items():
             z.writestr(jmeno, obsah)
-    return _pridej_prilohu3(out.getvalue(), firma, p3, zlom=False)
+    return _pridej_prilohu3(out.getvalue(), firma, p3)
 
 
 def priloha3_pdf(firma: str, p3: dict) -> bytes:
@@ -624,7 +643,6 @@ def priloha3_html(firma: str, p3: dict) -> str:
 # počítá ze stylů a numbering.xml jako ve Wordu (bez stránkování, záhlaví, zápatí).
 _ZNACKA = re.compile(r'⟦(\w+)⟧')
 _ZNAK_BEHU = {_W + 'tab': ' ', _W + 'br': '\n', _W + 'cr': '\n'}
-_DO_SIDLA = {'ulice': 'sidlo', 'psc': 'sidlo', 'mesto': 'sidlo'}   # vstup → pole náhledu
 _RIMSKE = ((1000, 'm'), (900, 'cm'), (500, 'd'), (400, 'cd'), (100, 'c'), (90, 'xc'),
            (50, 'l'), (40, 'xl'), (10, 'x'), (9, 'ix'), (5, 'v'), (4, 'iv'), (1, 'i'))
 NAHLED_CSS = """<style>
@@ -776,8 +794,15 @@ def _kostra_nahledu(druh: str, poli: int, navic: int = 0) -> str:
     return ''.join(bloky(root.find(_W + 'body')))
 
 
+def klic_nahledu(druh: str, vstup: str) -> str:
+    """Pole náhledu, do kterého se vstup propisuje (sídlo nebo rejstřík se skládá z víc vstupů)."""
+    mapa = MAPA_WORD[druh]
+    return vstup if vstup in mapa else next(
+        (k for k, (_, _, vstupy) in _ODVOZENE.items() if vstup in vstupy and k in mapa), vstup)
+
+
 def popisy_nahledu(druh: str) -> dict:
-    return {k: popis for k, popis, _ in POLE_SMLOUVY[druh]} | {k: popis for k, (_, popis) in _ODVOZENE.items()}
+    return {k: popis for k, popis, _ in POLE_SMLOUVY[druh]} | {k: popis for k, (_, popis, _) in _ODVOZENE.items()}
 
 
 def hodnota_nahledu(klic: str, data: dict) -> str:
@@ -990,7 +1015,7 @@ def formular_xlsx(data: dict) -> bytes:
 
 def ma_pristup(prava) -> bool:
     prava = prava or ()
-    return 'vse' in prava or any(p in prava for p in (PRAVO_CTENAR, PRAVO_NAKUPCI, PRAVO_SPRAVCE))
+    return 'vse' in prava or any(p in prava for p in (PRAVO_CTENAR, PRAVO_NAKUPCI, PRAVO_SPRAVCE, PRAVO_PODPISY))
 
 
 def je_spravce(prava) -> bool:
@@ -1067,19 +1092,25 @@ def inicializace_db():
         conn.close()
 
 
+# Formulář nemá vlastní podepsaný soubor – ukazuje ten od své smlouvy.
+_VYBER = (f'SELECT t.*, (SELECT s.podepsano FROM {TABULKA} s WHERE s.id=t.smlouva_id) AS smlouva_podepsano '
+          f'FROM {TABULKA} t')
+
+
 def _radek(r: dict) -> dict:
+    r['podepsano'] = r.get('smlouva_podepsano') or r['podepsano']
     r['data'] = json.loads(r['data'] or '{}')
     r['priloha3'] = json.loads(r.get('priloha3') or '{}')
     return r
 
 
 def nacti_seznam(druh: str | None, autor_id: int | None) -> list[dict]:
-    """druh=None → všechny druhy (knihovna); autor_id=None → všech autorů, jinak jen vlastní."""
+    """druh=None → všechny druhy (knihovna), 'ostatni' → i dokumenty ze šablon; autor_id=None → všech autorů, jinak jen vlastní."""
     conn = _spojeni()
     try:
         cur = conn.cursor(dictionary=True)
-        sql = f'SELECT * FROM {TABULKA} WHERE (%s IS NULL OR druh=%s)'
-        args = [druh, druh]
+        args = list(DRUHY if druh is None else DRUHY_OSTATNI if druh == 'ostatni' else [druh])
+        sql = f'{_VYBER} WHERE druh IN ({", ".join(["%s"] * len(args))})'
         if autor_id is not None:
             sql += ' AND autor_id=%s'
             args.append(autor_id)
@@ -1093,7 +1124,7 @@ def nacti(pid: int) -> dict | None:
     conn = _spojeni()
     try:
         cur = conn.cursor(dictionary=True)
-        cur.execute(f'SELECT * FROM {TABULKA} WHERE id=%s', (pid,))
+        cur.execute(f'{_VYBER} WHERE id=%s', (pid,))
         r = cur.fetchone()
         return _radek(r) if r else None
     finally:
@@ -1253,10 +1284,16 @@ def _pole(popis: str, hodnota: str, napoveda: str = '', jen_cist: bool = False, 
     return vstup
 
 
-def _napoj_na_nahled(vstup, klic: str, hodnota=None, zastupny: str = ''):
+def _hodnota(vstup) -> str:
+    """Text pole bez okrajových mezer; tabulátor na začátku nechává = prázdná první buňka řádku z Excelu."""
+    return (vstup.value or '').strip(' \r\n')
+
+
+def _napoj_na_nahled(vstup, klic: str, hodnota=None, zastupny: str = '', oblast: str = ''):
     """Klik do pole zvýrazní jeho místo v náhledu a najede na něj (jen uvnitř rámečku —
-    scrollIntoView by posouval i stránku); s `hodnota` se psaní hned propisuje do náhledu."""
-    vyber = json.dumps(f'.dod-pole[data-k="{klic}"]')
+    scrollIntoView by posouval i stránku); s `hodnota` se psaní hned propisuje do náhledu.
+    Bez `oblast` (CSS výběr) platí pro všechny náhledy stránky: hlavička smlouvy je i v přílohách."""
+    vyber = json.dumps(f'{oblast} .dod-pole[data-k="{klic}"]')
     vstup.classes(f'dod-in-{klic}')
     vstup.on('focus', js_handler=(
         '() => { document.querySelectorAll(".dod-pole.aktivni").forEach(e => e.classList.remove("aktivni"));'
@@ -1274,7 +1311,7 @@ def _napoj_na_nahled(vstup, klic: str, hodnota=None, zastupny: str = ''):
 
 
 def _s_nahledem(vykresli_pole, vyrob_nahled, poznamka: str, pod_poli=None):
-    """Pole vlevo, náhled dokumentu vpravo; klik na pole v náhledu skočí do vstupu.
+    """Pole vlevo, náhled dokumentu vpravo; klik na pole v náhledu skočí do vstupu. Vrací prvek náhledu.
     `pod_poli` = další obsah levého sloupce pod poznámkou (příloha č. 3)."""
     with ui.element('div').classes('w-full grid grid-cols-1 lg:grid-cols-2 gap-6 items-start'):
         with ui.column().classes('w-full gap-1'):
@@ -1287,13 +1324,15 @@ def _s_nahledem(vykresli_pole, vyrob_nahled, poznamka: str, pod_poli=None):
         except Exception as exc:             # chybějící / vadná šablona nesmí shodit celý formulář
             ui.label(f'Náhled nejde zobrazit: {exc}').classes('text-red-600')
             return
-        ui.html(obsah, sanitize=False) \
+        return ui.html(obsah, sanitize=False) \
             .classes('dod-nahled-box w-full overflow-auto bg-white border rounded-lg p-6 lg:sticky lg:top-4') \
             .style('max-height: 80vh') \
             .on('click', js_handler=(
                 '(e) => { const s = e.target.closest(".dod-pole")'
                 ' || e.target.closest("td")?.querySelector(".dod-pole");'
-                ' if (s) document.querySelector(".dod-in-" + s.dataset.k + " input")?.focus(); }'))
+                ' if (!s) return;'
+                ' const k = ".dod-in-" + s.dataset.k.replace(/^sortiment_.*/, "sortiment_0_0") + " :is(input, textarea)";'
+                ' (s.closest(".dod-oblast")?.querySelector(k) || document.querySelector(k))?.focus(); }'))
 
 
 def _popis_stavu(p: dict) -> str:
@@ -1303,7 +1342,9 @@ def _popis_stavu(p: dict) -> str:
 
 
 def stav_podpisu(p: dict) -> str:
-    if p['druh'] == 'formular' or p['stav'] != 'schvaleno':
+    if p['druh'] == 'formular':
+        return 'Formulář se smlouvou' if p['podepsano'] else 'Formulář bez smlouvy'
+    if p['stav'] != 'schvaleno':
         return ''
     return 'Smlouva je kompletní' if p['podepsano'] else 'Chybí podepsaná smlouva'
 
@@ -1379,11 +1420,12 @@ def vykresli(user_id: int, user_name: str, vsechna_prava: list):
         return
     spravce = je_spravce(vsechna_prava)
     nakupci = spravce or PRAVO_NAKUPCI in vsechna_prava
-    vidi_vse = spravce or PRAVO_CTENAR in vsechna_prava
+    podpisy = spravce or PRAVO_PODPISY in vsechna_prava      # nahrává podepsané verze i k cizím smlouvám
+    vidi_vse = podpisy or PRAVO_CTENAR in vsechna_prava
     k_sekce, k_detail = f'dodavatel_sekce_{user_id}', f'dodavatel_detail_{user_id}'
 
     def _jdi(sekce=None, detail=None):
-        app.storage.user[k_sekce] = sekce
+        app.storage.user[k_sekce] = 'ostatni' if sekce in DOKUMENTY else sekce
         app.storage.user[k_detail] = detail
         _panel.refresh()
 
@@ -1398,7 +1440,7 @@ def vykresli(user_id: int, user_name: str, vsechna_prava: list):
             with ui.row().classes('w-full gap-8 flex-wrap pt-4'):
                 for d, (ikona, nazev) in DLAZDICE.items():
                     ao._dlazdice(ikona, nazev, lambda d=d: _jdi(d))
-                if vidi_vse:      # knihovna = všechny případy → jen správce a čtenář
+                if vidi_vse:      # knihovna = všechny případy → ne pro nákupčí
                     ao._dlazdice('📚', 'Knihovna smluv', lambda: _jdi(KNIHOVNA))
             return
         if detail:
@@ -1411,7 +1453,9 @@ def vykresli(user_id: int, user_name: str, vsechna_prava: list):
     # ── seznam ──
     def _seznam(sekce):
         knihovna = sekce == KNIHOVNA
-        ao._hlavicka('Knihovna smluv' if knihovna else DRUHY[sekce], lambda: _jdi(), 'Zpět na Nový dodavatel')
+        s_druhem = knihovna or sekce == 'ostatni'      # seznam s víc druhy smluv
+        ao._hlavicka('Knihovna smluv' if knihovna else DLAZDICE[sekce][1] if s_druhem else DRUHY[sekce],
+                     lambda: _jdi(), 'Zpět na Nový dodavatel')
         try:
             zaznamy = nacti_seznam(None if knihovna else sekce, None if knihovna or vidi_vse else user_id)
         except Exception as exc:
@@ -1419,6 +1463,13 @@ def vykresli(user_id: int, user_name: str, vsechna_prava: list):
             return
         if knihovna:
             ui.label('Všechny smlouvy a formuláře dodavatelů – jen ke čtení.').classes('text-gray-600 mb-3')
+        elif nakupci and sekce == 'ostatni':
+            ui.label('Co chcete založit?').classes('text-lg font-bold text-gray-700')
+            with ui.element('div').classes('w-full grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2 mb-4'):
+                for d in DRUHY_OSTATNI:
+                    ui.button(NAZVY[d], icon='upload_file' if d == 'ostatni' else 'description',
+                              on_click=lambda d=d: _novy(d)).props('no-caps outline align=left').classes('w-full')
+            ui.label('Založené smlouvy').classes('text-lg font-bold text-gray-700')
         elif nakupci:
             ui.button('Nový formulář' if sekce == 'formular' else 'Nová smlouva', icon='add',
                       on_click=lambda: _novy(sekce)).props('no-caps').classes('mb-3')
@@ -1427,7 +1478,7 @@ def vykresli(user_id: int, user_name: str, vsechna_prava: list):
         f = dict(app.storage.user.get(k_filtr) or {})
 
         def _radky(vyber):
-            return [{'id': p['id'], 'druh': DLAZDICE[p['druh']][1], 'firma': p['data'].get('firma', ''),
+            return [{'id': p['id'], 'druh': NAZVY[p['druh']], 'firma': p['data'].get('firma', ''),
                      'autor': p['autor'], 'stav': _popis_stavu(p), 'barva': STAV_BARVA[p['stav']],
                      'podepsano': bool(p['podepsano']), 'podpis': stav_podpisu(p),
                      'vytvoreno': p['vytvoreno'].strftime('%d.%m.%Y'),
@@ -1450,13 +1501,14 @@ def vykresli(user_id: int, user_name: str, vsechna_prava: list):
             ui.input(placeholder='Hledat – dodavatel, IČO, jméno, cokoli…', value=f.get('hledat') or '',
                      on_change=lambda e: _filtruj('hledat', e.value)) \
                 .props('outlined dense clearable debounce=300').classes('w-72')
-            if knihovna:
-                _vyber('druh', 'Druh', {d: nazev for d, (_, nazev) in DLAZDICE.items()})
+            if s_druhem:
+                _vyber('druh', 'Druh', {d: NAZVY[d] for d in (NAZVY if knihovna else DRUHY_OSTATNI)})
             _vyber('stav', 'Stav', list(dict.fromkeys(_popis_stavu({'druh': d, 'stav': st}) for st in STAVY
                                                       for d in (DRUHY if knihovna else [sekce]))))
             _vyber('autor', 'Nákupčí', sorted({p['autor'] for p in zaznamy}))
-            if sekce != 'formular':
-                _vyber('podpis', 'Podepsaná smlouva', ['Smlouva je kompletní', 'Chybí podepsaná smlouva'])
+            _vyber('podpis', 'Podepsaná smlouva',
+                   ['Smlouva je kompletní', 'Chybí podepsaná smlouva'] * (sekce != 'formular')
+                   + ['Formulář se smlouvou', 'Formulář bez smlouvy'] * (knihovna or sekce == 'formular'))
             for klic, popis in (('od', 'Založeno od'), ('do', 'Založeno do')):
                 ui.input(popis, value=f.get(klic) or '', on_change=lambda e, klic=klic: _filtruj(klic, e.value)) \
                     .props('outlined dense clearable stack-label type=date').classes('w-40')
@@ -1468,14 +1520,13 @@ def vykresli(user_id: int, user_name: str, vsechna_prava: list):
         vyber = vyfiltruj(zaznamy, f)
         pocet.set_text(f'Zobrazeno {len(vyber)} z {len(zaznamy)}')
         sloupce = [{'name': 'id', 'label': 'Č.', 'field': 'id', 'align': 'left', 'sortable': True}]
-        if knihovna:
+        if s_druhem:
             sloupce.append({'name': 'druh', 'label': 'Druh', 'field': 'druh', 'align': 'left', 'sortable': True})
         sloupce += [{'name': 'firma', 'label': 'Dodavatel', 'field': 'firma', 'align': 'left', 'sortable': True},
                     {'name': 'autor', 'label': 'Nákupčí', 'field': 'autor', 'align': 'left', 'sortable': True},
                     {'name': 'stav', 'label': 'Stav', 'field': 'stav', 'align': 'left', 'sortable': True}]
-        if sekce != 'formular':
-            sloupce.append({'name': 'podpis', 'label': 'Podepsaná smlouva', 'field': 'podpis', 'align': 'left'})
-        sloupce += [{'name': 'vytvoreno', 'label': 'Založeno', 'field': 'vytvoreno', 'align': 'left'},
+        sloupce += [{'name': 'podpis', 'label': 'Podepsaná smlouva', 'field': 'podpis', 'align': 'left'},
+                    {'name': 'vytvoreno', 'label': 'Založeno', 'field': 'vytvoreno', 'align': 'left'},
                     {'name': 'upraveno', 'label': 'Změněno', 'field': 'upraveno', 'align': 'left'},
                     {'name': 'otevrit', 'label': '', 'field': 'id'}]
         t = ui.table(columns=sloupce, rows=_radky(vyber), row_key='id', pagination=25) \
@@ -1493,16 +1544,16 @@ def vykresli(user_id: int, user_name: str, vsechna_prava: list):
 
     async def _novy(druh):
         if druh != 'formular':
-            pid = zaloz(druh, user_id, user_name, dict(VYCHOZI_ZAKLADNI) if druh == 'zakladni' else {})
+            pid = zaloz(druh, user_id, user_name, dict(VYCHOZI.get(druh, {})))
             _log(f'Nová smlouva ({druh}) č. {pid}')
             _jdi(druh, pid)
             return
-        # Formulář: první krok = výběr vlastní kompletní (schválené a podepsané) smlouvy.
+        # Formulář: první krok = výběr vlastní schválené smlouvy; podepsaná se může nahrát později.
         pouzite = {f['smlouva_id'] for f in nacti_seznam('formular', None)}
         smlouvy = [s for d in ('jednoducha', 'zakladni', 'ostatni') for s in nacti_seznam(d, user_id)
-                   if s['stav'] == 'schvaleno' and s['podepsano'] and s['id'] not in pouzite]
+                   if s['stav'] == 'schvaleno' and s['id'] not in pouzite]
         if not smlouvy:
-            ui.notify('Nemáte žádnou schválenou a podepsanou smlouvu, ke které ještě není formulář.',
+            ui.notify('Nemáte žádnou schválenou smlouvu, ke které ještě není formulář.',
                       type='warning')
             return
         with ui.dialog() as dlg, ui.card().classes('w-[36rem]'):
@@ -1532,9 +1583,8 @@ def vykresli(user_id: int, user_name: str, vsechna_prava: list):
             ui.label(f'Nákupčí: {p["autor"]}').classes('text-gray-600')
             if knihovna:
                 ui.label('Knihovna smluv – jen ke čtení').classes('text-gray-500 italic')
-            if druh != 'formular' and p['stav'] == 'schvaleno':
-                ui.badge('Smlouva je kompletní' if p['podepsano'] else 'Chybí podepsaná smlouva',
-                         color='green' if p['podepsano'] else 'red').classes('text-base px-3 py-1')
+            if stav_podpisu(p):
+                ui.badge(stav_podpisu(p), color='green' if p['podepsano'] else 'red').classes('text-base px-3 py-1')
         if p['stav'] == 'vraceno' and p['vraceni_duvod']:
             ui.label(f'Vráceno k opravě: {p["vraceni_duvod"]}') \
                 .classes('w-full p-3 rounded bg-red-50 text-red-800 mb-2')
@@ -1555,6 +1605,12 @@ def vykresli(user_id: int, user_name: str, vsechna_prava: list):
                                       on_click=lambda: _nahled_smlouvy(smlouva)).props('no-caps dense flat')
                             ui.button('Náhled na přílohu č. 3', icon='contact_mail',
                                       on_click=lambda: _nahled_prilohy3(smlouva)).props('no-caps dense flat')
+                        if smlouva['data'].get('prilohy'):
+                            with ui.row().classes('w-full items-center gap-2 mb-1'):
+                                ui.label('Další přílohy:').classes('text-gray-600')
+                                for pr in smlouva['data']['prilohy']:
+                                    ui.button(PRILOHY[pr['typ']], icon='visibility', on_click=lambda pr=pr:
+                                              _nahled_dokumentu(pr, smlouva['data'])).props('no-caps dense flat')
                         with ui.element('div').classes(
                                 'grid grid-cols-[auto_1fr] xl:grid-cols-[auto_1fr_auto_1fr] gap-x-3 text-sm'):
                             for _, k, popis, _ in POLE_FORMULARE:
@@ -1586,11 +1642,11 @@ def vykresli(user_id: int, user_name: str, vsechna_prava: list):
             _s_nahledem(_pole_formulare, lambda: nahled_formulare_html(p['data'] | prevzate, prevzate),
                         'Vpravo je formulář tak, jak vypadá v Excelu: žlutě jsou vyplňovaná pole, modře '
                         'údaje převzaté ze smlouvy. Prázdné modré buňky se nevyplňují.')
-        elif druh == 'ostatni':   # mimořádná smlouva: dokumenty ze šablon (+) nebo vlastní PDF
+        elif druh == 'ostatni':   # mimořádná smlouva: bez šablony a náhledu, smlouva jde jako PDF
             with ui.column().classes('w-full max-w-5xl gap-1'):
                 ui.label('Dodavatel').classes('text-lg font-bold text-gray-700 mt-4')
                 with ui.element('div').classes('w-full grid grid-cols-1 lg:grid-cols-2 gap-x-4 gap-y-2'):
-                    for k, popis, napoveda in _STRANA + _PODPIS[-2:]:
+                    for k, popis, napoveda in _STRANA:
                         vstupy[k] = _pole(popis, p['data'].get(k, ''), napoveda, not lze)
                 ui.label('Důvod smlouvy').classes('text-lg font-bold text-gray-700 mt-4')
                 vstupy['duvod'] = ui.textarea(placeholder='Proč je potřeba mimořádná smlouva',
@@ -1599,46 +1655,51 @@ def vykresli(user_id: int, user_name: str, vsechna_prava: list):
                 if not lze:
                     vstupy['duvod'].props['readonly'] = True
                 _priloha3_sekce(p, muze_p3, vstupy.get('firma'))
-                _prilohy_sekce(p, lze, lambda: _data())
         else:
             popisy = popisy_nahledu(druh)
 
             def _hodnoty():
-                return {k: (x.value or '').strip() for k, x in vstupy.items()}
+                return {k: _hodnota(x) for k, x in vstupy.items()}
 
             def _pole_smlouvy():
                 sekce = None
                 for pole in POLE_SMLOUVY[druh]:
                     s = 'Prodávající' if pole in _STRANA else 'Podpis za prodávajícího' if pole in _PODPIS \
-                        else 'Obchodní podmínky'
+                        else 'Údaje dokumentu' if druh in DOKUMENTY else 'Obchodní podmínky'
                     if s != sekce:
                         sekce = s
                         ui.label(s).classes('text-lg font-bold text-gray-700 mt-4')
-                        sloupce = '2xl:grid-cols-2' if s == 'Obchodní podmínky' else 'xl:grid-cols-2'   # dlouhé popisky
+                        sloupce = '2xl:grid-cols-2' if pole not in _STRANA + _PODPIS else 'xl:grid-cols-2'   # dlouhé popisky
                         mrizka = ui.element('div').classes(f'w-full grid grid-cols-1 {sloupce} gap-x-4 gap-y-2')
                     k, popis, napoveda = pole
-                    klic = _DO_SIDLA.get(k, k)
+                    klic = klic_nahledu(druh, k)
                     with mrizka:
-                        vstupy[k] = _pole(popis, p['data'].get(k, ''), napoveda, not lze)
-                    _napoj_na_nahled(vstupy[k], klic, lambda klic=klic: hodnota_nahledu(klic, _hodnoty()),
-                                     f'[{popisy[klic]}]')
+                        vstupy[k] = _pole(popis, p['data'].get(k, ''), napoveda, not lze, k == 'sortiment')
+                    if k == 'sortiment':      # tabulka: mění se i počet řádků → náhled se překreslí celý (níže)
+                        vstupy[k].props('debounce=400').classes('col-span-full')
+                        _napoj_na_nahled(vstupy[k], 'sortiment_0_0')
+                        continue
+                    # i složená pole, která má jen hlavička příloh („vedeném u Krajského soudu")
+                    for kl in [o for o, (_, _, z) in _ODVOZENE.items() if k in z and o != klic] + [klic]:
+                        _napoj_na_nahled(vstupy[k], kl, lambda kl=kl: hodnota_nahledu(kl, _hodnoty()),
+                                         f'[{popisy[kl]}]')
 
-            def _pod_poli():
-                _priloha3_sekce(p, muze_p3, vstupy.get('firma'))
-                if druh == 'zakladni':
-                    _prilohy_sekce(p, lze, lambda: _data())
-
-            _s_nahledem(_pole_smlouvy, lambda: nahled_html(druh, p['data']),
-                        'Žlutě jsou ve smlouvě vyznačena vyplňovaná pole. Místo a data podpisu '
-                        '(šedé tečky) se doplní ručně při podpisu.', _pod_poli)
+            nahled = _s_nahledem(_pole_smlouvy, lambda: nahled_html(druh, p['data']),
+                                 'Žlutě jsou ve smlouvě vyznačena vyplňovaná pole. Místo a data podpisu '
+                                 '(šedé tečky) se doplní ručně při podpisu.',
+                                 lambda: _priloha3_sekce(p, muze_p3, vstupy.get('firma')))
+            if nahled and 'sortiment' in vstupy:
+                vstupy['sortiment'].on_value_change(lambda _e: nahled.set_content(nahled_html(druh, _hodnoty())))
 
         def _data():
             d = dict(p['data'])
-            d.update({k: (v.value or '').strip() for k, v in vstupy.items()})
+            d.update({k: _hodnota(v) for k, v in vstupy.items()})
             if druh == 'formular' and smlouva:
                 d.update(prevzate)
             return d
 
+        if druh == 'zakladni' or p['data'].get('prilohy'):      # u ostatních jen dokumenty přidané dřív, než dostaly vlastní druh
+            _prilohy_sekce(p, lze, _data)
         if druh == 'ostatni':
             _soubor(p, 'navrh', 'Návrh smlouvy (PDF)', PRIPONY_PDF, lze, 'Návrh smlouvy uložen.', _data)
 
@@ -1666,8 +1727,7 @@ def vykresli(user_id: int, user_name: str, vsechna_prava: list):
             if lze and p['stav'] in ('rozpracovano', 'vraceno') and p['autor_id'] == user_id:
                 async def _ke_schvaleni():
                     if druh == 'ostatni' and not p['navrh'] and not p['data'].get('prilohy'):
-                        ui.notify('Nejdřív přidejte dokument tlačítkem +, nebo nahrajte návrh smlouvy (PDF).',
-                                  type='warning')
+                        ui.notify('Nejdřív nahrajte návrh smlouvy (PDF).', type='warning')
                         return
                     spravci = await asyncio.to_thread(intranet_data.ziskej_emaily_s_pravem, PRAVO_SPRAVCE)
                     await _akce('Odesláno ke schválení', (
@@ -1711,11 +1771,16 @@ def vykresli(user_id: int, user_name: str, vsechna_prava: list):
                           on_click=lambda: _stahni(p, _data(), 'docx')).props('no-caps outline')
                 ui.button('Stáhnout PDF', icon='picture_as_pdf',
                           on_click=lambda: _stahni(p, _data(), 'pdf')).props('no-caps outline')
-                if p3_vyplnena(p['priloha3']):
-                    ui.button('Word + příloha č. 3', icon='description',
-                              on_click=lambda: _stahni(p, _data(), 'docx', True)).props('no-caps outline')
-                    ui.button('PDF + příloha č. 3', icon='picture_as_pdf',
-                              on_click=lambda: _stahni(p, _data(), 'pdf', True)).props('no-caps outline')
+                if druh == 'zakladni':
+                    async def _vse():
+                        btn_vse.props('loading')     # každá příloha se převádí zvlášť, trvá to
+                        try:
+                            await _stahni(p, _data(), 'zip')
+                        finally:
+                            btn_vse.props(remove='loading')
+
+                    btn_vse = ui.button('Stáhnout vše včetně příloh (ZIP)', icon='folder_zip',
+                                        on_click=_vse).props('no-caps outline')
             if druh == 'formular':
                 ui.button('Stáhnout formulář (Excel)', icon='table_view', on_click=lambda: ui.download.content(
                     formular_xlsx(_data()), f'formular_dodavatel_{p["id"]}.xlsx')).props('no-caps outline')
@@ -1724,15 +1789,17 @@ def vykresli(user_id: int, user_name: str, vsechna_prava: list):
 
         if druh != 'formular' and p['stav'] == 'schvaleno':
             _soubor(p, 'podepsano', 'Podepsaná smlouva', PRIPONY_PDF if druh == 'ostatni' else PRIPONY_PODPIS,
-                    not knihovna and (spravce or p['autor_id'] == user_id),
-                    'Podepsaná smlouva uložena – smlouva je kompletní.')
+                    not knihovna and (podpisy or p['autor_id'] == user_id),
+                    'Podepsaná smlouva uložena – smlouva je kompletní.', po_prvnim=_dopln_smlouvu)
 
-    async def _stahni(p, data, typ, s_prilohou3=False):
+    async def _stahni(p, data, typ):
         jmeno = re.sub(r'[^\w.-]+', '_', f'smlouva_{p["druh"]}_{p["id"]}_{(data.get("firma") or "")[:40]}'
-                                         f'{"_s_prilohou3" if s_prilohou3 else ""}.{typ}')
+                                         f'{"_vse" if typ == "zip" else ""}.{typ}')
         try:
-            obsah = await asyncio.to_thread(smlouva_docx if typ == 'docx' else smlouva_pdf, p['druh'], data,
-                                            p['priloha3'] if s_prilohou3 else None)
+            if typ == 'zip':
+                obsah = await asyncio.to_thread(smlouva_vse_zip, p['druh'], data, p['priloha3'])
+            else:
+                obsah = await asyncio.to_thread(smlouva_docx if typ == 'docx' else smlouva_pdf, p['druh'], data)
         except Exception as exc:
             ui.notify(f'Export selhal: {exc}', type='negative')
             return
@@ -1772,12 +1839,9 @@ def vykresli(user_id: int, user_name: str, vsechna_prava: list):
                 else:
                     ui.html(obsah, sanitize=False).classes('dod-nahled-box w-full overflow-auto bg-white border '
                                                            'rounded-lg p-6').style('max-height: 75vh')
-            elif s['navrh']:      # mimořádná smlouva: vlastní PDF a/nebo dokumenty ze šablon
+            elif s['navrh']:      # mimořádná smlouva: vlastní PDF
                 ui.button('Návrh smlouvy (PDF)', icon='download',
                           on_click=lambda: _stahni_ulozeny(s, 'navrh')).props('no-caps outline')
-            for pr in s['data'].get('prilohy', []):
-                ui.button(PRILOHY[pr['typ']], icon='visibility',
-                          on_click=lambda pr=pr: _nahled_dokumentu(pr, s['data'])).props('no-caps outline')
         dlg.open()
 
     def _nahled_prilohy3(s, firma=None, p3=None):
@@ -1861,63 +1925,72 @@ def vykresli(user_id: int, user_name: str, vsechna_prava: list):
         dlg.open()
 
     def _prilohy_sekce(p, muze, data_smlouvy):
-        """Přílohy základní smlouvy / dokumenty ostatních smluv (tlačítko +). Mění přímo p['data']['prilohy'], takže se uloží
+        """Další přílohy základní smlouvy (tlačítko +). Mění přímo p['data']['prilohy'], takže se uloží
         a schválí s ostatními poli smlouvy; hlavičku a podpis přebírají z `data_smlouvy()`."""
         prilohy = p['data'].setdefault('prilohy', [])
-        nadpis, pridat = (('Dokumenty smlouvy', 'Přidat dokument') if p['druh'] == 'ostatni'
-                          else ('Další přílohy smlouvy', 'Přidat přílohu'))
 
         def _zmen(zmena):
             zmena()
             _karty.refresh()
+
+        def _pole_prilohy(pr, oblast):
+            typ = pr['typ']
+            verze = {t: n for t, n in PRILOHY.items()      # jiná verze téhož dokumentu (název do čárky)
+                     if n.split(',')[0] == PRILOHY[typ].split(',')[0]}
+            if muze and len(verze) > 1:
+                ui.select(verze, value=typ, label='Verze', on_change=lambda e: _zmen(
+                    lambda: pr.update(typ=e.value))).props('outlined dense').classes('w-full')
+            else:
+                ui.label(PRILOHY[typ]).classes('font-bold')
+            with ui.element('div').classes('w-full grid grid-cols-1 gap-x-4 gap-y-2 '
+                                           + ('xl:grid-cols-3' if typ == 'priloha4' else 'xl:grid-cols-2')):
+                for k, popis, napoveda in POLE_PRILOH[typ]:
+                    vstup = _pole(popis, pr['data'].get(k, ''), napoveda, not muze, k == 'sortiment')
+                    vstup.on_value_change(lambda e, k=k: pr['data'].update({k: _hodnota(e.sender)}))
+                    if k == 'sortiment':
+                        vstup.classes('col-span-full')
+                        _napoj_na_nahled(vstup, 'sortiment_0_0', oblast=oblast)
+                    else:
+                        _napoj_na_nahled(vstup, k, lambda vstup=vstup: _hodnota(vstup), f'[{popis}]', oblast)
+
+        def _tlacitka_prilohy(pr):
+            with ui.row().classes('w-full gap-2'):
+                ui.button('Náhled', icon='visibility',
+                          on_click=lambda: _nahled_dokumentu(pr, data_smlouvy())).props('no-caps flat')
+                if p['stav'] == 'schvaleno' or spravce:
+                    for popis, ikona, fmt in (('Stáhnout Word', 'description', 'docx'),
+                                              ('Stáhnout PDF', 'picture_as_pdf', 'pdf')):
+                        ui.button(popis, icon=ikona, on_click=lambda fmt=fmt: _stahni(
+                            p | {'druh': pr['typ']}, data_smlouvy() | pr['data'], fmt)).props('no-caps flat')
+                if muze:
+                    ui.button('Odebrat', icon='delete',
+                              on_click=lambda: _zmen(lambda: prilohy.remove(pr))).props('no-caps flat color=red')
 
         @ui.refreshable
         def _karty():
             if not prilohy:
                 ui.label('Zatím nic přidáno.').classes('text-gray-400')
             for pr in prilohy:
-                typ = pr['typ']
-                verze = {t: n for t, n in PRILOHY.items()      # jiná verze téhož dokumentu (název do čárky)
-                         if n.split(',')[0] == PRILOHY[typ].split(',')[0]}
-                with ui.card().classes('w-full'):
-                    if muze and len(verze) > 1:
-                        ui.select(verze, value=typ, label='Verze', on_change=lambda e, pr=pr: _zmen(
-                            lambda: pr.update(typ=e.value))).props('outlined dense').classes('w-full')
-                    else:
-                        ui.label(PRILOHY[typ]).classes('font-bold')
-                    with ui.element('div').classes('w-full grid grid-cols-1 gap-x-4 gap-y-2 '
-                                                   + ('xl:grid-cols-3' if typ == 'priloha4' else 'xl:grid-cols-2')):
-                        for k, popis, napoveda in POLE_PRILOH[typ]:
-                            vstup = _pole(popis, pr['data'].get(k, ''), napoveda, not muze, k == 'sortiment')
-                            # tabulátor na začátku řádku z Excelu = prázdná první buňka, proto ne celé strip()
-                            vstup.on_value_change(lambda e, d=pr['data'], k=k: d.update({k: (e.value or '').strip(' \n')}))
-                            if k == 'sortiment':
-                                vstup.classes('col-span-full')
-                    with ui.row().classes('w-full gap-2'):
-                        ui.button('Náhled', icon='visibility', on_click=lambda pr=pr: _nahled_dokumentu(
-                            pr, data_smlouvy())).props('no-caps flat')
-                        if p['stav'] == 'schvaleno' or spravce:
-                            for popis, ikona, fmt in (('Stáhnout Word', 'description', 'docx'),
-                                                      ('Stáhnout PDF', 'picture_as_pdf', 'pdf')):
-                                ui.button(popis, icon=ikona, on_click=lambda pr=pr, fmt=fmt: _stahni(
-                                    p | {'druh': pr['typ']}, data_smlouvy() | pr['data'], fmt)).props('no-caps flat')
-                        if muze:
-                            ui.button('Odebrat', icon='delete', on_click=lambda pr=pr: _zmen(
-                                lambda: prilohy.remove(pr))).props('no-caps flat color=red')
-            if muze:
-                with ui.button(pridat, icon='add').props('no-caps outline'), ui.menu():
-                    for typ in NABIDKA[p['druh']]:
+                with ui.card().classes('w-full dod-oblast') as karta:
+                    _s_nahledem(lambda: _pole_prilohy(pr, f'#{karta.html_id}'),
+                                lambda: nahled_html(pr['typ'], data_smlouvy() | pr['data']),
+                                'Místo a data podpisu (šedé tečky) se doplní ručně při podpisu.',
+                                lambda: _tlacitka_prilohy(pr))
+            if muze and p['druh'] == 'zakladni':
+                with ui.button('Přidat přílohu', icon='add').props('no-caps outline'), ui.menu():
+                    for typ in NABIDKA:
                         ui.menu_item(PRILOHY[typ], on_click=lambda typ=typ: _zmen(
-                            lambda: prilohy.append({'typ': typ, 'data': dict(VYCHOZI_PRILOH.get(typ, {}))})))
+                            lambda: prilohy.append({'typ': typ, 'data': {}})))
 
-        ui.label(nadpis).classes('text-lg font-bold text-gray-700 mt-4')
+        ui.label('Další přílohy smlouvy').classes('text-lg font-bold text-gray-700 mt-4')
         ui.label('Údaje prodávajícího a podpis se přebírají z polí nahoře. Ukládá se tlačítkem Uložit '
                  'a schvaluje se společně se smlouvou.').classes('text-sm text-gray-500')
         _karty()
 
-    def _soubor(p, sloupec, nadpis, pripony, muze, hotovo, data_fn=None):
+    def _soubor(p, sloupec, nadpis, pripony, muze, hotovo, data_fn=None, po_prvnim=None):
         """Soubor případu ve sloupci `sloupec` (+ `{sloupec}_nazev`): návrh mimořádné smlouvy
-        nebo podepsaná smlouva. S `data_fn` se při nahrání uloží i rozepsaná pole (refresh by je zahodil)."""
+        nebo podepsaná smlouva. S `data_fn` se při nahrání uloží i rozepsaná pole (refresh by je zahodil).
+        `po_prvnim(p, obsah, ext)` se zavolá po prvním nahrání, při výměně souboru už ne."""
         with ui.card().classes('w-full max-w-2xl mt-6 p-4'):
             ui.label(nadpis).classes('text-lg font-bold')
             if p[sloupec]:
@@ -1964,39 +2037,58 @@ def vykresli(user_id: int, user_name: str, vsechna_prava: list):
                             pass
                     _log(f'Nahrán soubor ({nadpis}): {_nazev(p)}')
                     ui.notify(hotovo, type='positive')
+                    if po_prvnim and not p[sloupec]:
+                        await po_prvnim(p, obsah, ext)
                     _panel.refresh()
                 ui.upload(label=f'Nahrát – {popis}, max 10 MB',
                           on_upload=_nahraj, auto_upload=True, max_file_size=MAX_PRILOHA) \
                     .props(f'accept="{",".join(pripony)}"').classes('w-full')
 
+    async def _dopln_smlouvu(p, obsah, ext):
+        """Podepsaná smlouva nahraná až po odeslání formuláře k nastavení → poslat ji příjemcům dodatečně."""
+        f = next((f for f in nacti_seznam('formular', None)
+                  if f['smlouva_id'] == p['id'] and f['stav'] == 'schvaleno'), None)
+        if not f:
+            return
+        firma = f['data'].get('firma', '')
+        prijemci = await asyncio.to_thread(intranet_data.ziskej_emaily_s_pravem, PRAVO_PRIJEMCE)
+        ok, chyba = await asyncio.to_thread(
+            _posli, prijemci, f'Podepsaná smlouva dodavatele: {firma}',
+            f'K formuláři dodavatele {firma} (IČO {f["data"].get("ico", "")}) byla nahrána podepsaná smlouva, '
+            f'najdete ji v příloze.\nNahrál(a): {user_name}.', [(f'smlouva_{p["id"]}_podepsana{ext}', obsah)])
+        if chyba or not ok:
+            ui.notify('Smlouva je uložená, ale e-mail k nastavení nedošel: '
+                      f'{", ".join(chyba) or "nikdo nemá právo Příjemce"} – přepošlete ji ručně.',
+                      type='warning', timeout=0, close_button='OK')
+
     async def _k_nastaveni(p, _data):
         smlouva = nacti(p['smlouva_id']) if p['smlouva_id'] else None
-        if not smlouva or not smlouva['podepsano']:
-            ui.notify('Ke smlouvě chybí podepsaná verze – nelze odeslat.', type='warning')
-            return
         prijemci = await asyncio.to_thread(intranet_data.ziskej_emaily_s_pravem, PRAVO_PRIJEMCE)
         if not prijemci:
             ui.notify('Nikdo nemá právo „Příjemce – nastavení dodavatele" – není komu poslat.', type='warning')
             return
         data = _data()
-        try:
-            with open(os.path.join(PRILOHY_DIR, smlouva['podepsano']), 'rb') as f:
-                podpis = f.read()
-        except OSError:
-            ui.notify('Soubor podepsané smlouvy na serveru chybí – nahrajte ho ke smlouvě znovu.',
-                      type='negative')
-            return
-        ext = os.path.splitext(smlouva['podepsano'])[1]
         firma = data.get('firma', '')
-        prilohy = [(f'formular_dodavatel_{p["id"]}.xlsx', formular_xlsx(data)),
-                   (f'smlouva_{smlouva["id"]}_podepsana{ext}', podpis)]
+        prilohy = [(f'formular_dodavatel_{p["id"]}.xlsx', formular_xlsx(data))]
+        v_priloze = ('V příloze je formulář nového dodavatele. Podepsaná smlouva zatím chybí, '
+                     'přijde dalším e-mailem, jakmile bude nahraná.')
+        if smlouva and smlouva['podepsano']:
+            try:
+                with open(os.path.join(PRILOHY_DIR, smlouva['podepsano']), 'rb') as f:
+                    podpis = f.read()
+            except OSError:
+                ui.notify('Soubor podepsané smlouvy na serveru chybí – nahrajte ho ke smlouvě znovu.',
+                          type='negative')
+                return
+            prilohy.append((f'smlouva_{smlouva["id"]}_podepsana{os.path.splitext(smlouva["podepsano"])[1]}', podpis))
+            v_priloze = 'V příloze je formulář nového dodavatele a podepsaná smlouva.'
         vysledek = {}
 
         def _odesli():
             vysledek['ok'], vysledek['chyba'] = _posli(prijemci, f'Založení dodavatele: {firma}',
                           f'Prosím o založení dodavatele {firma} (IČO {data.get("ico", "")}).\n'
                           f'Nákupčí: {p["autor"]}, schválil(a): {user_name}.\n\n'
-                          f'V příloze je formulář nového dodavatele a podepsaná smlouva.', prilohy)
+                          f'{v_priloze}', prilohy)
             return vysledek['ok']
         # Stav se mění se zamčeným řádkem a potvrdí se, až když e-mail odešel: když neodejde,
         # formulář zůstane ke schválení; druhý klik / druhý správce mezitím čeká a pak dostane konflikt.

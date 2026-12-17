@@ -266,6 +266,7 @@ ZAKLADNI_PRAVA = {
     'dodavatel_nakupci':  {'kategorie': 'Modul Nový dodavatel', 'nazev': 'Nákupčí',  'popis': 'Vyplňuje smlouvy a formuláře k založení dodavatele a odesílá je ke schválení. Vidí jen své případy.', 'ikona': 'edit_note'},
     'dodavatel_ctenar':   {'kategorie': 'Modul Nový dodavatel', 'nazev': 'Čtenář',   'popis': 'Vidí všechny případy včetně knihovny, nic nezadává.', 'ikona': 'visibility'},
     'dodavatel_spravce':  {'kategorie': 'Modul Nový dodavatel', 'nazev': 'Správce',  'popis': 'Vidí a může vše: opravuje, vrací k opravě a schvaluje smlouvy. Chodí mu e-mail o každé smlouvě ke schválení.', 'ikona': 'local_police'},
+    'dodavatel_podpisy':  {'kategorie': 'Modul Nový dodavatel', 'nazev': 'Podepsané smlouvy', 'popis': 'Ke schváleným smlouvám všech nákupčích nahrává podepsané verze. Vidí všechny případy, nic dalšího nemění.', 'ikona': 'draw'},
     'dodavatel_prijemce': {'kategorie': 'Modul Nový dodavatel', 'nazev': 'Příjemce – nastavení dodavatele', 'popis': 'Dostává e-mailem schválené podklady k nastavení dodavatele. Samo o sobě přístup do modulu nedává.', 'ikona': 'mark_email_read'},
 
     # Prodejní aktivity – sítě — klíče musí sedět s PRAVO_* v intranet_promo_site.py.

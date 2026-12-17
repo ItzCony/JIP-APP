@@ -11,8 +11,8 @@ from lxml import etree
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import intranet_dodavatel as M  # noqa: E402
 
-assert len(M.NABIDKA['zakladni']) == 9 and len(M.NABIDKA['ostatni']) == 11
-for typ in M.NABIDKA['zakladni']:
+assert len(M.NABIDKA) == 9 and len(M.DOKUMENTY) == 11 and not set(M.NABIDKA) & set(M.DOKUMENTY)
+for typ in M.NABIDKA:
     klice = [k for k, _, _ in M.POLE_SMLOUVY[typ]]
     assert len(klice) == len(set(klice)), typ
     data = {k: f'<{k}>' for k in klice}
@@ -76,8 +76,11 @@ def _text(typ, data):
     return ''.join(t.text or '' for t in etree.fromstring(dokument).iter(M._W + 't')).replace('\xa0', ' ')
 
 
-for typ in M.NABIDKA['ostatni']:
+for typ in M.DOKUMENTY:
+    assert len(typ) <= 20      # sloupec druh VARCHAR(20)
     klice = [k for k, _, _ in M.POLE_SMLOUVY[typ]]
+    # každé pole formuláře má místo v živém náhledu (sortiment se překresluje celý)
+    assert all(M.klic_nahledu(typ, k) in M.MAPA_WORD[typ] for k in klice if k != 'sortiment'), typ
     assert len(klice) == len(set(klice)), typ
     data = {k: f'<{k}>' for k in klice} | {'ulice': '<sidlo>', 'psc': '', 'mesto': ''}
     data.pop('sortiment', None)
@@ -87,7 +90,13 @@ for typ in M.NABIDKA['ostatni']:
     for v in VZORY[typ]:
         assert re.search(v, text), (typ, v)
     assert '⟦' not in M.nahled_html(typ, data), typ
-    assert set(M.VYCHOZI_PRILOH.get(typ, {})) <= set(klice), typ
+    assert set(M.VYCHOZI.get(typ, {})) <= set(klice), typ
+
+assert [k for k, _, _ in M.POLE_SMLOUVY['ppwr_obecne']] == ['firma', 'ulice', 'psc', 'mesto', 'ico', 'dic']
+assert all(M.klic_nahledu('zakladni', k) == 'sidlo' for k in ('ulice', 'psc', 'mesto'))
+assert M.klic_nahledu('plus_jip', 'soud') == 'rejstrik' and M.klic_nahledu('edi', 'soud') == 'soud_2p'
+assert M.prevzate_ze_smlouvy('edi', {'firma': 'A'})['smlouva'] == 'mimořádná'
+assert set(M.NAZVY) == set(M.DRUHY)
 
 # --- Sortiment z Excelu: prázdná první buňka, víc řádků než šablona, středníky.
 for typ, radku in M.RADKU_SORTIMENTU.items():
@@ -106,5 +115,44 @@ assert M._zmeny_pro_historii(p, {'data': nove}) == [
     ('Další přílohy', None, 'Příloha č. 4 – množstevní slevy a bonusy: 1. sleva – procent = 5')]
 assert M._zmeny_pro_historii(p, {'data': {'firma': 'A', 'prilohy': []}}) == []
 assert M._zmeny_pro_historii(p | {'data': nove}, {'data': nove}) == []
+
+# --- Formulář jde založit i bez podepsané smlouvy; stav se bere od smlouvy, v každé fázi schvalování.
+r = {'druh': 'formular', 'stav': 'ke_schvaleni', 'data': '{}', 'podepsano': None}
+assert M.stav_podpisu(M._radek(r | {'smlouva_podepsano': None})) == 'Formulář bez smlouvy'
+assert M.stav_podpisu(M._radek(r | {'smlouva_podepsano': 'x.pdf'})) == 'Formulář se smlouvou'
+assert M.stav_podpisu(M._radek(r | {'druh': 'zakladni', 'stav': 'schvaleno'})) == 'Chybí podepsaná smlouva'
+
+# --- Právo „Podepsané smlouvy": do modulu pustí, správcem nedělá; klíče sedí s katalogem práv.
+assert M.ma_pristup([M.PRAVO_PODPISY]) and not M.je_spravce([M.PRAVO_PODPISY]) and not M.ma_pristup([M.PRAVO_PRIJEMCE])
+katalog = open(os.path.join(os.path.dirname(M.__file__), 'intranet_prava.py'), encoding='utf-8').read()
+for pravo in (M.PRAVO_CTENAR, M.PRAVO_NAKUPCI, M.PRAVO_SPRAVCE, M.PRAVO_PRIJEMCE, M.PRAVO_PODPISY):
+    assert f"'{pravo}':" in katalog, pravo
+
+# --- Živý náhled příloh: pole přílohy má v náhledu místo a nekryje se s polem smlouvy.
+for typ in M.NABIDKA:
+    klice = {k for k, _, _ in M.POLE_PRILOH[typ]}
+    assert klice <= set(M.MAPA_WORD[typ]) and not klice & {k for k, _, _ in M.POLE_SMLOUVY['zakladni']}, typ
+
+# --- „Stáhnout vše": každý dokument zvlášť, údaje dodavatele i v přílohách, stejná příloha dvakrát se nepřepíše.
+def _pdf(docx):     # místo převodu LibreOffice jen nalezené hodnoty
+    text = zipfile.ZipFile(io.BytesIO(docx)).read('word/document.xml').decode()
+    return ' '.join(x for x in ('ACME', 'U999', 'S777', 'S888', 'L555') if x in text).encode()
+
+
+puvodni, M._docx_na_pdf = M._docx_na_pdf, _pdf
+data = {'firma': 'ACME', 'prilohy': [{'typ': 'prilohaA_bez', 'data': {'letak1_oken': 'L555'}},
+                                     {'typ': 'priloha4', 'data': {'sleva1_procent': 'S777'}},
+                                     {'typ': 'priloha4', 'data': {'sleva1_procent': 'S888'}}]}
+p4 = M.PRILOHY['priloha4']
+for d, p3, cekam in ((data, {'ucet': 'U999'}, {
+        'Rámcová smlouva – základní.pdf': b'ACME',
+        'Příloha č. 3 – kontaktní údaje prodávajícího.pdf': b'ACME U999',
+        f'{p4}.pdf': b'ACME S777', f'{p4} (2).pdf': b'ACME S888',
+        f'{M.PRILOHY["prilohaA_bez"]}.pdf': b'ACME L555'}),
+        ({'firma': 'ACME'}, None, {'Rámcová smlouva – základní.pdf': b'ACME'})):
+    z = zipfile.ZipFile(io.BytesIO(M.smlouva_vse_zip('zakladni', d, p3)))
+    assert {n: z.read(n) for n in z.namelist()} == cekam, z.namelist()
+assert not any(set(n) & set('\\/:*?"<>|') for n in M.PRILOHY.values())     # názvy souborů ve Windows
+M._docx_na_pdf = puvodni
 
 print('OK')
