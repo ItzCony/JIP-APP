@@ -4,10 +4,10 @@ Dvě dlaždice:
 - Přehled akcí — zadávací datová sada, dva listy jako soubor „Promo akce_evidence_sítě…_zadávání“:
   „Akce“ (s číslem akce) a „Kompenzace ostatní“ (bez čísla akce). Office vkládá formulářem nebo
   importem Excelu ve formátu „vzor formulář akce“ a upravuje; analytik po skončení akce importuje
-  vypočtenou částku ke kompenzaci (akce = číslo akce, ostatní = měsíc + odběratel + dodavatel).
+  vypočtenou částku ke kompenzaci po pobočkách (akce = číslo akce, ostatní = měsíc + odběratel + dodavatel).
 - Fakturace — zápis_{rok} / zápis_OST._{rok} jsou součty Přehledu akcí za měsíc + odběratele +
   dodavatele, zápis_mimořádné_{rok} jsou ruční řádky; účetní k nim píše Č.OOD a poznámku.
-  Rozpad pobočky = kontingenční tabulka nad importovanými daty (list „data“ přefakturačního souboru).
+  Rozpad pobočky = kontingenční tabulka nad kompenzací z Přehledu akcí po pobočkách.
 
 Každá změna jde do logu řádku (👁 očičko) i do audit logu portálu. Očičko ve Fakturaci svítí,
 když od posledního otevření historie řádek (nebo jeho položky v Přehledu akcí) změnil někdo jiný.
@@ -65,6 +65,7 @@ POLE_FAKT = {
     'cislo_ood': 'Č.OOD',
     'poznamka': 'Poznámka',
 }
+BEZ_POBOCKY = 'Bez pobočky'
 _POLE_SKUPINY = ('mesic', 'odberatel', 'dodavatel')   # v zápisech dané skupinou, needitují se
 
 _MAX_CASTKA = Decimal('1e12')
@@ -79,7 +80,7 @@ def role(prava) -> dict:
     return {
         'admin': admin,
         'office': admin or PRAVO_OFFICE in p,         # vkládá a upravuje akce
-        'analytik': admin or PRAVO_ANALYTIK in p,     # import kompenzace a rozpadu
+        'analytik': admin or PRAVO_ANALYTIK in p,     # import kompenzace
         'ucetni': admin or PRAVO_UCETNI in p,         # Č.OOD, poznámka, mimořádné
         'vidi_akce': admin or bool(p & {PRAVO_OFFICE, PRAVO_ANALYTIK}),
         'vidi_fakt': admin or bool(p & set(PRAVA)),
@@ -245,8 +246,6 @@ _HLAVICKY_VZOR = (('mesic', 'mesic'), ('cisloakce', 'cislo_akce'), ('nazevodbera
                   ('dodavatel', 'dodavatel'), ('kodzbozi', 'kod'), ('nazevzbozi', 'nazev'),
                   ('termintrvani(akce)?od', 'termin_od'), ('termintrvani(akce)?do', 'termin_do'),
                   ('zpetnakompenzace', 'kc_mj'), ('vypoctenacastka', 'vypoctena'), ('email', 'email'))
-_HLAVICKY_ROZPAD = (('mesic', 'mesic'), ('akce', 'akce'), ('zakaznik', 'zakaznik'), ('nazevodberatele', 'zakaznik'),
-                    ('dodavatel', 'dodavatel'), ('pobocka', 'pobocka'), ('kompenzace', 'kompenzace'))
 
 
 def _mapuj(hlavicka, vzory) -> dict:
@@ -322,15 +321,26 @@ def nacti_polozky_formulare(text: str) -> list[tuple[int, dict]]:
     return vysledek
 
 
-def nacti_kompenzaci(text: str) -> tuple[list[tuple[str, Decimal]], list[str]]:
-    """Vložené „Kód ⇥ Částka“ → [(kód, částka)], chyby. Nečíselný první řádek = hlavička."""
+def _pobocka(v) -> str:
+    """„010 - Pardubice“, „10“ i „Pardubice“ → „010 - Pardubice“; neznámá = ValueError."""
+    import intranet_asm      # líně: těžký modul, odsud jen číselník poboček
+    t = _norm_hlavicka(v)
+    for kod, nazev in intranet_asm._POBOCKY_NAZVY_OZ.items():
+        if t in (kod, kod.lstrip('0'), _norm_hlavicka(nazev), _norm_hlavicka(kod + nazev)):
+            return intranet_asm._oz_pobocka_label(kod)
+    raise ValueError(f'„{v}“ není pobočka')
+
+
+def nacti_kompenzaci(text: str) -> tuple[list[tuple[str, str, Decimal]], list[str]]:
+    """Vložené „Kód ⇥ Pobočka ⇥ Částka“ → [(kód, pobočka, částka)], chyby. Pobočka smí chybět (''),
+    nečíselný první řádek = hlavička."""
     polozky, chyby = [], []
     for i, radek in enumerate((text or '').splitlines(), 1):
         casti = [c.strip() for c in re.split(r'[\t;]', radek) if c.strip()]
         if not casti:
             continue
-        if len(casti) < 2:
-            chyby.append(f'Řádek {i}: čekám kód a částku')
+        if len(casti) not in (2, 3):
+            chyby.append(f'Řádek {i}: čekám kód, pobočku a částku')
             continue
         try:
             castka = _castka(casti[-1])
@@ -339,20 +349,23 @@ def nacti_kompenzaci(text: str) -> tuple[list[tuple[str, Decimal]], list[str]]:
                 continue
             chyby.append(f'Řádek {i}: {e}')
             continue
-        polozky.append((casti[0], castka))
+        try:
+            polozky.append((casti[0], _pobocka(casti[1]) if len(casti) == 3 else '', castka))
+        except ValueError as e:
+            chyby.append(f'Řádek {i}: {e}')
     if not polozky and not chyby:
         chyby.append('Nejsou vložené žádné kódy s částkou.')
     return polozky, chyby
 
 
 def kompenzace_z_xlsx(obsah: bytes) -> str:
-    """První list Excelu → text „kód ⇥ částka“ do vkládacího pole (sloupce podle hlavičky, jinak A a B)."""
+    """První list Excelu → text „kód ⇥ pobočka ⇥ částka“ do vkládacího pole (podle hlavičky, jinak kód A, částka B)."""
     wb = _sesit(obsah)
     try:
         radky = list(wb.worksheets[0].iter_rows(values_only=True))
     finally:
         wb.close()
-    ik, ic, start = 0, 1, 0
+    ik, ip, ic, start = 0, None, 1, 0
     if radky:
         hl = [_norm_hlavicka(h) for h in radky[0]]
         kod = next((i for i, h in enumerate(hl) if h.startswith('kod')), None)
@@ -360,76 +373,36 @@ def kompenzace_z_xlsx(obsah: bytes) -> str:
                        for i, h in enumerate(hl) if slovo in h), None)
         if kod is not None and castka is not None:
             ik, ic, start = kod, castka, 1
+            ip = next((i for i, h in enumerate(hl) if h.startswith('pobock')), None)
     out = []
     for r in radky[start:]:
         if len(r) > max(ik, ic) and not _prazdne(r[ik]) and not _prazdne(r[ic]):
-            out.append(f'{_text(r[ik], 50)}\t{r[ic]}')
+            pobocka = _text(r[ip], 120) if ip is not None and ip < len(r) else ''
+            out.append(f'{_text(r[ik], 50)}\t{pobocka}\t{r[ic]}')
     return '\n'.join(out)
 
 
-def sparuj_kompenzaci(polozky_akce: list[dict], vlozene) -> tuple[list[tuple[dict, Decimal]], list[str]]:
-    """Kódy z importu → položky vybrané akce. Chyba, když kód v akci není, je tam víckrát nebo 2× v importu."""
+def sparuj_kompenzaci(polozky_akce: list[dict], vlozene) -> tuple[list[tuple[dict, dict]], list[str]]:
+    """Kódy z importu → [(položka vybrané akce, {pobočka: částka})]. Chyba, když kód v akci není, je tam
+    víckrát, je v importu 2× pro stejnou pobočku nebo s pobočkou i bez ní (řádek se součtem)."""
     podle_kodu = defaultdict(list)
     for r in polozky_akce:
         podle_kodu[_kod_klic(r['kod'])].append(r)
-    zmeny, chyby, videne = [], [], set()
-    for kod, castka in vlozene:
+    zmeny, chyby, videne = {}, [], set()
+    for kod, pobocka, castka in vlozene:
         k = _kod_klic(kod)
         cil = podle_kodu.get(k, [])
-        if k in videne:
-            chyby.append(f'Kód {kod} je v importu vícekrát')
+        if (k, pobocka) in videne:
+            chyby.append(f'Kód {kod} je v importu vícekrát' + (f' pro pobočku {pobocka}' if pobocka else ''))
         elif not cil:
             chyby.append(f'Kód {kod} ve vybrané akci není')
         elif len(cil) > 1:
             chyby.append(f'Kód {kod} je ve vybrané akci {len(cil)}× – doplňte ho ručně')
         else:
-            zmeny.append((cil[0], castka))
-        videne.add(k)
-    return zmeny, chyby
-
-
-def nacti_rozpad_xlsx(obsah: bytes) -> tuple[list[dict], list[str]]:
-    """List se sloupci MĚSÍC, AKCE, ZÁKAZNÍK, DODAVATEL, POBOČKA, KOMPENZACE → (řádky, chyby)."""
-    wb = _sesit(obsah)
-    radky, chyby, nalezeno = [], [], False
-    try:
-        for ws in wb.worksheets:
-            it = ws.iter_rows(values_only=True)
-            mapa, cislo = {}, 0
-            for cislo, hl in enumerate(it, start=1):          # hlavička v prvních 5 řádcích
-                mapa = _mapuj(hl, _HLAVICKY_ROZPAD)
-                if {'mesic', 'zakaznik', 'dodavatel', 'pobocka', 'kompenzace'} <= mapa.keys() or cislo >= 5:
-                    break
-            if not {'mesic', 'zakaznik', 'dodavatel', 'pobocka', 'kompenzace'} <= mapa.keys():
-                continue
-            nalezeno = True
-            for i, h in enumerate(it, start=cislo + 1):
-                s = {k: h[c] if c < len(h) else None for k, c in mapa.items()}
-                if all(_prazdne(v) for v in s.values()):
-                    continue
-                try:
-                    kompenzace = _castka(s['kompenzace'])
-                    mesic = _mesic(s['mesic'])
-                except ValueError as e:
-                    chyby.append(f'List {ws.title}, řádek {i}: {e}')
-                    continue
-                if kompenzace is None:
-                    continue                                    # pobočka bez částky
-                r = {'mesic': mesic, 'akce': _text(s.get('akce'), 50), 'zakaznik': _text(s['zakaznik'], 120),
-                     'dodavatel': _text(s['dodavatel'], 120), 'pobocka': _text(s['pobocka'], 120),
-                     'kompenzace': kompenzace}
-                chybi = [n for k, n in (('mesic', 'měsíc'), ('zakaznik', 'zákazník'), ('dodavatel', 'dodavatel'),
-                                        ('pobocka', 'pobočka')) if not r[k]]
-                if chybi:
-                    chyby.append(f'List {ws.title}, řádek {i}: chybí {", ".join(chybi)}')
-                else:
-                    radky.append(r)
-            break                                               # stačí první list s daty
-    finally:
-        wb.close()
-    if not nalezeno:
-        chyby.append('V souboru není list se sloupci MĚSÍC, AKCE, ZÁKAZNÍK, DODAVATEL, POBOČKA, KOMPENZACE.')
-    return radky, chyby
+            zmeny.setdefault(k, (cil[0], {}))[1][pobocka] = castka
+        videne.add((k, pobocka))
+    chyby += [f'Kód {r["kod"]} je v importu s pobočkou i bez ní' for r, c in zmeny.values() if '' in c and len(c) > 1]
+    return list(zmeny.values()), list(dict.fromkeys(chyby))
 
 
 # =========================================================
@@ -476,6 +449,22 @@ def radky_fakturace(akce: list[dict], fakturace: list[dict], rok: int, druh: str
                     'auto': rucni is None, 'cislo_ood': f['cislo_ood'] if f else '',
                     'poznamka': f['poznamka'] if f else ''})
     return sorted(out, key=lambda r: (r['mesic'] or 99, r['odberatel'].casefold(), r['dodavatel'].casefold()))
+
+
+def rozpad_pobocek(akce: list[dict], pobocky: dict) -> list[dict]:
+    """Data pro kontingenci z Přehledu akcí; pobocky = {id položky: {pobočka: částka}}.
+    Částka, kterou pobočky nepokrývají, jde do sloupce BEZ_POBOCKY – součet vždy sedí na vypočtenou částku."""
+    soucty = defaultdict(Decimal)
+    for a in akce:
+        casti = pobocky.get(a['id'], {})
+        # kompenzace ostatní se po pobočkách běžně nesledují → bez poboček do rozpadu nepatří
+        if a['vypoctena'] is None or not (casti or a['cislo_akce']):
+            continue
+        for pobocka, castka in (*casti.items(), (BEZ_POBOCKY, a['vypoctena'] - sum(casti.values()))):
+            if castka:
+                soucty[a['mesic'], a['cislo_akce'], a['odberatel'], a['dodavatel'], pobocka] += castka
+    return [{'mesic': m, 'akce': c, 'zakaznik': o, 'dodavatel': d, 'pobocka': p, 'kompenzace': castka}
+            for (m, c, o, d, p), castka in soucty.items()]
 
 
 def kontingence(data: list[dict]) -> tuple[list[str], list[dict]]:
@@ -528,16 +517,12 @@ _SCHEMA = (
         UNIQUE KEY uk_klic (klic),
         INDEX idx_rok (rok, druh)
     ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci""",
-    """CREATE TABLE IF NOT EXISTS promo_site_rozpad (
-        id INT AUTO_INCREMENT PRIMARY KEY,
-        rok SMALLINT NOT NULL,
-        mesic TINYINT NOT NULL,
-        akce VARCHAR(50) NOT NULL DEFAULT '',
-        zakaznik VARCHAR(120) NOT NULL,
-        dodavatel VARCHAR(120) NOT NULL,
+    """CREATE TABLE IF NOT EXISTS promo_site_pobocka (
+        akce_id INT NOT NULL,
         pobocka VARCHAR(120) NOT NULL,
-        kompenzace DECIMAL(15,2) NOT NULL,
-        INDEX idx_rok (rok, mesic)
+        castka DECIMAL(15,2) NOT NULL,
+        PRIMARY KEY (akce_id, pobocka),
+        FOREIGN KEY (akce_id) REFERENCES promo_site_akce(id) ON DELETE CASCADE
     ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci""",
     """CREATE TABLE IF NOT EXISTS promo_site_log (
         id INT AUTO_INCREMENT PRIMARY KEY,
@@ -606,8 +591,7 @@ def _zajisti_fakturaci(cur, rok, druh, mesic, odberatel, dodavatel) -> int:
 
 def nacti_roky() -> list[int]:
     with _transakce() as cur:
-        cur.execute('SELECT rok FROM promo_site_akce UNION SELECT rok FROM promo_site_fakturace '
-                    'UNION SELECT rok FROM promo_site_rozpad')
+        cur.execute('SELECT rok FROM promo_site_akce UNION SELECT rok FROM promo_site_fakturace')
         return [r['rok'] for r in cur.fetchall()]
 
 
@@ -713,20 +697,30 @@ def smaz_akci(aid: int, user_id, kdo) -> dict:
         return r
 
 
-def uloz_kompenzaci(zmeny: list[tuple[int, Decimal]], user_id, kdo) -> int:
-    """Import vypočtené částky: [(id položky, částka)] v jedné transakci. → počet změněných."""
+def uloz_kompenzaci(zmeny: list[tuple[int, dict]], user_id, kdo) -> int:
+    """Import vypočtené částky: [(id položky, {pobočka nebo '': částka})] v jedné transakci. → počet změněných."""
+    def popis(castka, casti):
+        return _zobraz(castka) + (f" ({'; '.join(f'{p}: {_zobraz(c)}' for p, c in sorted(casti.items()))})"
+                                  if casti else '')
     n = 0
     with _transakce() as cur:
-        for aid, castka in zmeny:
+        for aid, castky in zmeny:
+            castka, casti = sum(castky.values()), {p: c for p, c in castky.items() if p}
             cur.execute('SELECT vypoctena FROM promo_site_akce WHERE id = %s FOR UPDATE', (aid,))
             r = cur.fetchone()
             if r is None:
                 raise LookupError('Některou položku mezitím někdo smazal – načtěte akci znovu.')
-            if r['vypoctena'] == castka:
+            cur.execute('SELECT pobocka, castka FROM promo_site_pobocka WHERE akce_id = %s', (aid,))
+            stare = {x['pobocka']: x['castka'] for x in cur.fetchall()}
+            if r['vypoctena'] == castka and (not casti or casti == stare):
                 continue
             cur.execute('UPDATE promo_site_akce SET vypoctena = %s WHERE id = %s', (castka, aid))
+            cur.execute('DELETE FROM promo_site_pobocka WHERE akce_id = %s', (aid,))
+            if casti:
+                cur.executemany('INSERT INTO promo_site_pobocka (akce_id, pobocka, castka) VALUES (%s, %s, %s)',
+                                [(aid, p, c) for p, c in casti.items()])
             _loguj(cur, 'a', aid, user_id, kdo, f"{POLE['vypoctena']} (import)",
-                   _zobraz(r['vypoctena']), _zobraz(castka))
+                   popis(r['vypoctena'], stare), popis(castka, casti))
             n += 1
     return n
 
@@ -794,26 +788,15 @@ def historie(fid: int | None, akce_ids=()) -> list[dict]:
         return cur.fetchall()
 
 
-def nacti_rozpad(rok: int) -> list[dict]:
+def nacti_pobocky(rok: int) -> dict:
+    """Vypočtená částka po pobočkách: {id položky: {pobočka: částka}}."""
     with _transakce() as cur:
-        cur.execute('SELECT mesic, akce, zakaznik, dodavatel, pobocka, kompenzace FROM promo_site_rozpad '
-                    'WHERE rok = %s ORDER BY id', (rok,))
-        return cur.fetchall()
-
-
-def uloz_rozpad(rok: int, radky: list[dict]) -> list[int]:
-    """Nahradí data rozpadu za měsíce, které jsou v importu. → seznam nahrazených měsíců."""
-    mesice = sorted({r['mesic'] for r in radky})
-    if not mesice:
-        return []
-    with _transakce() as cur:
-        cur.execute(f'DELETE FROM promo_site_rozpad WHERE rok = %s AND mesic IN ({", ".join(["%s"] * len(mesice))})',
-                    (rok, *mesice))
-        cur.executemany('INSERT INTO promo_site_rozpad (rok, mesic, akce, zakaznik, dodavatel, pobocka, kompenzace) '
-                        'VALUES (%s, %s, %s, %s, %s, %s, %s)',
-                        [(rok, r['mesic'], r['akce'], r['zakaznik'], r['dodavatel'], r['pobocka'], r['kompenzace'])
-                         for r in radky])
-    return mesice
+        cur.execute('SELECT p.akce_id, p.pobocka, p.castka FROM promo_site_pobocka p '
+                    'JOIN promo_site_akce a ON a.id = p.akce_id WHERE a.rok = %s', (rok,))
+        pobocky = defaultdict(dict)
+        for x in cur.fetchall():
+            pobocky[x['akce_id']][x['pobocka']] = x['castka']
+        return pobocky
 
 
 def _upozorni_ucetni(text: str, krome_id):
@@ -910,7 +893,8 @@ def export_prehled(rok: int) -> bytes:
 
 
 def export_fakturace(rok: int) -> bytes:
-    return xlsx_fakturace(rok, nacti_akce(rok), nacti_fakturaci(rok), nacti_rozpad(rok))
+    akce = nacti_akce(rok)
+    return xlsx_fakturace(rok, akce, nacti_fakturaci(rok), rozpad_pobocek(akce, nacti_pobocky(rok)))
 
 
 # =========================================================
@@ -1382,9 +1366,11 @@ async def vykresli(user_id, user_name, vsechna_prava):
                                 label='Měsíc, odběratel a dodavatel', with_input=True) \
                 .props('outlined dense').classes('w-full')
             sel_ost.bind_visibility_from(vyber, 'value', value='ostatni')
-            ui.label('Kódy a částky – jeden řádek = Kód zboží ⇥ Vypočtená částka ke kompenzaci '
-                     '(zkopírujte dva sloupce z Excelu), nebo nahrajte Excel.').classes('text-sm text-gray-600')
-            text = ui.textarea(placeholder='02215101\t4694,40').props('outlined').classes('w-full font-mono') \
+            ui.label('Jeden řádek = Kód zboží ⇥ Pobočka ⇥ Vypočtená částka ke kompenzaci (zkopírujte tři sloupce '
+                     'z Excelu), nebo nahrajte Excel. Součet poboček se zapíše k položce a pobočky se propíšou do '
+                     'Fakturace → Rozpad pobočky.').classes('text-sm text-gray-600')
+            text = ui.textarea(placeholder='02215101\t010 - Pardubice\t50\n02215101\t032 - Olomouc\t60') \
+                .props('outlined').classes('w-full font-mono') \
                 .style('min-height: 160px')
 
             async def nahrano(e):
@@ -1397,7 +1383,7 @@ async def vykresli(user_id, user_name, vsechna_prava):
                         return
                     if not dlg.is_deleted:
                         text.value = hodnota
-            upload = ui.upload(label='nebo Excel (sloupce Kód zboží a Vypočtená částka)', on_upload=nahrano,
+            upload = ui.upload(label='nebo Excel (sloupce Kód zboží, Pobočka, Vypočtená částka)', on_upload=nahrano,
                                auto_upload=True, max_file_size=10 * 1024 * 1024) \
                 .props('accept=".xlsx" flat bordered').classes('w-full')
             chyby_box = ui.column().classes('w-full gap-0')
@@ -1441,7 +1427,7 @@ async def vykresli(user_id, user_name, vsechna_prava):
                         tl.props(remove='loading')
                         ui.notify(f'Import se nepodařil: {ex}', type='negative')
                     return
-                celkem = sum((c for _, c in zmeny), Decimal(0))
+                celkem = sum((sum(c.values()) for _, c in zmeny), Decimal(0))
                 _log(f'Přehled akcí — import kompenzace, {popis}: změněno {n} z {len(zmeny)} položek, '
                      f'celkem {_zobraz(celkem)} Kč')
                 if n:
@@ -1464,9 +1450,9 @@ async def vykresli(user_id, user_name, vsechna_prava):
         zalozky = {**{d: n.format(rok=rok) for d, n in DRUHY.items()}, 'rozpad': 'Rozpad pobočky'}
         druh = app.storage.user.get(f'{k_list}_f') if app.storage.user.get(f'{k_list}_f') in zalozky else 'zapis'
         try:
-            akce, fakturace, rozpad = await asyncio.gather(
+            akce, fakturace, pobocky = await asyncio.gather(
                 asyncio.to_thread(nacti_akce, rok), asyncio.to_thread(nacti_fakturaci, rok),
-                asyncio.to_thread(nacti_rozpad, rok))
+                asyncio.to_thread(nacti_pobocky, rok))
         except Exception as e:
             ui.label(f'Fakturaci se nepodařilo načíst: {e}').classes('text-red-600')
             return
@@ -1485,18 +1471,18 @@ async def vykresli(user_id, user_name, vsechna_prava):
                       on_click=lambda: _stahni(f'Promo_akce_site_fakturace_{rok}.xlsx', export_fakturace, rok)) \
                 .props('no-caps flat color=primary')
         if druh == 'rozpad':
-            with mista:
-                if r['analytik']:
-                    ui.button('Import dat rozpadu', icon='upload_file', on_click=_import_rozpadu) \
-                        .props('no-caps outline color=teal')
-            _grid_rozpadu(rozpad)
+            _grid_rozpadu(rozpad_pobocek(akce, pobocky))
         else:
             await _grid_fakturace(rok, druh, akce, fakturace, mista)
 
     def _grid_rozpadu(rozpad):
         pobocky, kont = kontingence(rozpad)
         if not kont:
-            ui.label('Pro tento rok zatím nejsou data rozpadu po pobočkách.').classes('text-gray-500')
+            ui.label('Pro tento rok zatím není vypočtená kompenzace. Rozpad se doplní sám po importu kompenzace '
+                     's pobočkami v Přehledu akcí.').classes('text-gray-500')
+        elif BEZ_POBOCKY in pobocky:
+            ui.label(f'Sloupec „{BEZ_POBOCKY}“ = kompenzace vložená bez poboček. Doplníte ji novým importem kompenzace '
+                     's pobočkami v Přehledu akcí.').classes('text-gray-500')
         # pobočky a součet se roztáhnou na šířku okna (bez bílé plochy vpravo); při mnoha pobočkách drží
         # minWidth a tabulka se posouvá vodorovně
         num = {'type': 'rightAligned', 'filter': 'agNumberColumnFilter', 'flex': 1, 'minWidth': 110,
@@ -1513,56 +1499,6 @@ async def vykresli(user_id, user_name, vsechna_prava):
                   **{f'p{j}': float(x['pobocky'][p]) if p in x['pobocky'] else None for j, p in enumerate(pobocky)}}
                  for i, x in enumerate(kont)]
         _grid(sloupce, radky, [f'p{j}' for j in range(len(pobocky))] + ['celkem'], 'zakaznik')
-
-    async def _import_rozpadu():
-        rok = _rok()
-        with host, ui.dialog() as dlg, ui.card().classes('w-full max-w-2xl gap-2'):
-            ui.label(f'Import dat rozpadu po pobočkách – rok {rok}').classes('text-lg font-semibold')
-            ui.label('Excel s listem se sloupci MĚSÍC, AKCE, ZÁKAZNÍK, DODAVATEL, POBOČKA, KOMPENZACE '
-                     '(např. list „data“ přefakturačního souboru). Data za měsíce, které soubor obsahuje, '
-                     'se celá nahradí; ostatní měsíce zůstanou.').classes('text-sm text-gray-600')
-            vysledek = ui.column().classes('w-full gap-0')
-
-            async def nahrano(e):
-                with _zamceno(dlg, upload, zavrit):
-                    await _zpracuj_rozpad(e)
-
-            async def _zpracuj_rozpad(e):
-                _zpracovavam(vysledek)
-                try:
-                    radky, chyby = await asyncio.to_thread(nacti_rozpad_xlsx, await e.file.read())
-                except ValueError as ex:
-                    radky, chyby = [], [str(ex)]
-                if dlg.is_deleted:
-                    return
-                vysledek.clear()
-                if chyby or not radky:
-                    with vysledek:
-                        ui.label('Nic nenahráno:').classes('font-semibold text-red-700')
-                        for c in (chyby or ['Soubor neobsahuje žádné částky.'])[:30]:
-                            ui.label(c).classes('text-sm text-red-700')
-                    return
-                _zpracovavam(vysledek, f'Ukládám {len(radky)} řádků…')
-                try:
-                    mesice = await asyncio.to_thread(uloz_rozpad, rok, radky)
-                except Exception as ex:
-                    if not dlg.is_deleted:
-                        vysledek.clear()
-                        ui.notify(f'Import se nepodařil: {ex}', type='negative')
-                    return
-                _log(f'Fakturace — import rozpadu po pobočkách {e.file.name} ({rok}): {len(radky)} řádků, '
-                     f'nahrazené měsíce {", ".join(map(str, mesice))}')
-                if dlg.is_deleted:            # stránka mezitím zavřená/obnovená – uloženo, není co ukázat
-                    return
-                ui.notify(f'Nahráno {len(radky)} řádků za měsíce {", ".join(map(str, mesice))}.', type='positive')
-                dlg.submit(True)
-            upload = ui.upload(label='Excel (.xlsx)', on_upload=nahrano, auto_upload=True,
-                               max_file_size=20 * 1024 * 1024).props('accept=".xlsx"').classes('w-full')
-            zavrit = ui.button('Zavřít', on_click=lambda: dlg.submit(False)).props('flat').classes('self-end')
-        hotovo = await dlg
-        dlg.delete()
-        if hotovo:
-            await prekresli()
 
     async def _grid_fakturace(rok, druh, akce, fakturace, mista):
         try:

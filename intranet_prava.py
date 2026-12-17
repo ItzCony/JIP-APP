@@ -270,7 +270,7 @@ ZAKLADNI_PRAVA = {
 
     # Prodejní aktivity – sítě — klíče musí sedět s PRAVO_* v intranet_promo_site.py.
     'promo_site_office':   {'kategorie': 'Modul Prodejní aktivity – sítě', 'nazev': 'Office', 'popis': 'Vkládá (formulář i import „vzor formulář akce“) a upravuje akce v Přehledu akcí. Fakturaci jen čte.', 'ikona': 'edit_note'},
-    'promo_site_analytik': {'kategorie': 'Modul Prodejní aktivity – sítě', 'nazev': 'Analytik', 'popis': 'Čte vše. Zapisuje jen vypočtenou kompenzaci importem v Přehledu akcí a nahrává rozpad po pobočkách.', 'ikona': 'analytics'},
+    'promo_site_analytik': {'kategorie': 'Modul Prodejní aktivity – sítě', 'nazev': 'Analytik', 'popis': 'Čte vše. Zapisuje jen vypočtenou kompenzaci po pobočkách importem v Přehledu akcí.', 'ikona': 'analytics'},
     'promo_site_ucetni':   {'kategorie': 'Modul Prodejní aktivity – sítě', 'nazev': 'Účetní oddělení', 'popis': 'Ve Fakturaci zapisuje Č.OOD a poznámku ve všech třech zápisech (2026, OST., mimořádné). Rozpad poboček jen čte.', 'ikona': 'receipt_long'},
     'promo_site_admin':    {'kategorie': 'Modul Prodejní aktivity – sítě', 'nazev': 'Admin', 'popis': 'Může vše včetně mazání akcí a řádků fakturace.', 'ikona': 'admin_panel_settings'},
 

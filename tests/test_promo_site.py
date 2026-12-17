@@ -83,8 +83,21 @@ akce = [{'id': 1, 'kod': '02215101'}, {'id': 2, 'kod': '02215102'}, {'id': 3, 'k
 vlozene, ch = M.nacti_kompenzaci('2215101\t1 500,50\n02215102;-20\n999\t5\n777\t1\n2215101\t3')
 assert not ch, ch
 zmeny, ch = M.sparuj_kompenzaci(akce, vlozene)
-assert [(a['id'], c) for a, c in zmeny] == [(1, D('1500.50')), (2, D('-20'))], zmeny
+assert [(a['id'], c) for a, c in zmeny] == [(1, {'': D('1500.50')}), (2, {'': D('-20')})], zmeny
 assert len(ch) == 3 and any('999' in c for c in ch) and any('777' in c for c in ch) and any('vícekrát' in c for c in ch)
+
+# --- Kompenzace po pobočkách: kód, název i obojí je táž pobočka; překlep, duplicita a řádek se součtem jsou chyba.
+PA, OL = '010 - Pardubice', '032 - Olomouc'
+vlozene, ch = M.nacti_kompenzaci('Kód\tPobočka\tČástka\n2215101\t10\t50\n2215101\tolomouc\t60\n2215102\t010 - Pardubice\t5')
+assert not ch and [v[1] for v in vlozene] == [PA, OL, PA], (vlozene, ch)
+zmeny, ch = M.sparuj_kompenzaci(akce, vlozene)
+assert not ch and [(a['id'], c) for a, c in zmeny] == [(1, {PA: D('50'), OL: D('60')}), (2, {PA: D('5')})], zmeny
+assert 'není pobočka' in M.nacti_kompenzaci('2215101\tKofola\t50')[1][0]
+for spatne in ('2215101\t10\t50\n2215101\tPardubice\t60', '2215101\t10\t50\n2215101\t50'):
+    assert len(M.sparuj_kompenzaci(akce, M.nacti_kompenzaci(spatne)[0])[1]) == 1, spatne
+xl = M.kompenzace_z_xlsx(sesit({'List1': [['Kód zboží', 'Název', 'Pobočka', 'Vypočtená částka'],
+                                          ['02215101', 'Kofola', 10, 50.5], ['02215102', 'Kofola', None, 7]]}))
+assert M.nacti_kompenzaci(xl) == ([('02215101', PA, D('50.50')), ('02215102', '', D('7'))], []), xl
 
 # --- Fakturace: skupiny měsíc + odběratel + dodavatel, ruční kompenzace přebije součet, mimořádné jen z DB.
 A = [
@@ -109,18 +122,21 @@ assert any(r['fid'] == 10 for r in zapis)                       # zápis účetn
 assert [r['ids'] for r in M.radky_fakturace(A, F, 2026, 'ost')] == [[4]]
 assert [r['fid'] for r in M.radky_fakturace(A, F, 2026, 'mim')] == [11]
 
-# --- Rozpad poboček → kontingence (pobočky jako sloupce, součet celkem).
-rozpad = sesit({'Rozpad_pobočky_2026': [
-    ['MĚSÍC', 'AKCE', 'ZÁKAZNÍK', 'DODAVATEL', 'POBOČKA', 'KOMPENZACE'],
-    [1, '24/1/2026', 'Aramark', 'Red Bull', '011 - Praha', 100.5],
-    [1, '24/1/2026', 'Aramark', 'Red Bull', '010 - Pardubice', 20],
-    [1, '24/1/2026', 'Aramark', 'Red Bull', '011 - Praha', 1],
-]})
-data, ch = M.nacti_rozpad_xlsx(rozpad)
-assert len(data) == 3, (data, ch)
-pobocky, kont = M.kontingence(data)
-assert pobocky == ['010 - Pardubice', '011 - Praha']
-assert len(kont) == 1 and kont[0]['celkem'] == D('121.5') and kont[0]['pobocky']['011 - Praha'] == D('101.5')
+# --- Rozpad pobočky = kontingence nad Přehledem akcí, částka bez poboček jde do „Bez pobočky“.
+def pol(id_, cislo, castka, odb='MOL', list_='akce'):
+    return {'id': id_, 'list': list_, 'cislo_akce': cislo, 'odberatel': odb, 'dodavatel': 'Kofola', 'mesic': 1,
+            'termin_do': datetime.date(2026, 3, 31), 'vypoctena': castka}
+
+
+data = M.rozpad_pobocek(
+    [pol(1, 'a1', D('300')), pol(2, 'a1', D('10')), pol(3, 'a3', D('9')), pol(4, 'a4', None),
+     pol(5, '', D('4'), list_='ostatni'), pol(6, '', D('8'), odb='OMV', list_='ostatni')],
+    {1: {PA: D('50'), OL: D('60')}, 2: {PA: D('10')}, 4: {PA: D('5')}, 5: {OL: D('4')}})
+pob, kont = M.kontingence(data)
+assert pob == [PA, OL, M.BEZ_POBOCKY] and {x['mesic'] for x in kont} == {1}, (pob, kont)
+assert {x['akce']: (dict(x['pobocky']), x['celkem']) for x in kont} == {
+    'a1': ({PA: D('60'), OL: D('60'), M.BEZ_POBOCKY: D('190')}, D('310')),
+    'a3': ({M.BEZ_POBOCKY: D('9')}, D('9')), '': ({OL: D('4')}, D('4'))}, kont
 
 # --- Exporty se dají otevřít a mají správné listy.
 wb = openpyxl.load_workbook(io.BytesIO(M.xlsx_vzor()))
@@ -136,7 +152,7 @@ assert list(z[0]) == list(M.POLE_FAKT.values()), z[0]
 assert z[1:] == [(1, 'MOL', 'Kofola', 150, None, None), (2, 'MOL', 'Kofola', 42, 'OOD-1', None),
                  (3, 'X', 'Y', None, 'OOD-2', None)], z
 r = list(wb['Rozpad_pobočky_2026'].iter_rows(values_only=True))
-assert r[0][4:] == ('010 - Pardubice', '011 - Praha', 'Celkový součet') and r[-1][-1] == 121.5, r
+assert r[0][4:] == (PA, OL, M.BEZ_POBOCKY, 'Celkový součet') and r[-1][-1] == 323, r
 wb = openpyxl.load_workbook(io.BytesIO(M.xlsx_prehled(2026, A2)))
 assert len(wb.sheetnames) == 2
 
