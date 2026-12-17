@@ -5571,6 +5571,8 @@ _LETAKY_ZAPOR_SLOUPCE = ("Akční PC s DPH", "Akce s DPH")
 _LETAKY_ZAPOR_PRAH = -0.01
 _LETAKY_ZAPOR_FILL = "#ff0000"
 _LETAKY_ZAPOR_TEXT = "#000000"
+# NC3-ANC přímo ze sjetiny (sloupec O) se ve finální sestavě barví jako dopočítaný nc3_anc (V).
+_LETAKY_NC3_SLOUPEC = "NC3-ANC"
 
 
 def _letaky_nula_chyba(kanal, hlavicka, hodnota):
@@ -5586,19 +5588,23 @@ def _letaky_hlidane_sloupce(kanal, druh="kontrolni"):
     """Hlavičky ze sjetiny, které můžou dostat barvu (pro cellStyle a filtr)."""
     sl = list(_LETAKY_NULA_SLOUPCE.get(kanal, ()))
     if _letaky_druh(druh) == "finalni":
-        sl += [h for h in _LETAKY_ZAPOR_SLOUPCE if h not in sl]
+        sl += [h for h in (*_LETAKY_ZAPOR_SLOUPCE, _LETAKY_NC3_SLOUPEC) if h not in sl]
     return tuple(sl)
 
 
 def _letaky_bunka_styl(kanal, hlavicka, hodnota, druh="kontrolni"):
     """Barva buňky ze sjetiny jako (výplň, písmo), nebo None. Nula v hlídaném sloupci
-    platí pro oba druhy; záporná cena jen pro finální sestavu."""
+    platí pro oba druhy; záporná cena a NC3-ANC jen pro finální sestavu."""
     if _letaky_nula_chyba(kanal, hlavicka, hodnota):
         return (_LETAKY_NULA_FILL, _LETAKY_NULA_TEXT)
     if _letaky_druh(druh) == "finalni" and hlavicka in _LETAKY_ZAPOR_SLOUPCE:
         cislo = cp.parse_cislo(hodnota)
         if cislo is not None and cislo < _LETAKY_ZAPOR_PRAH:
             return (_LETAKY_ZAPOR_FILL, _LETAKY_ZAPOR_TEXT)
+    if _letaky_druh(druh) == "finalni" and hlavicka == _LETAKY_NC3_SLOUPEC:
+        barva = _letaky_klasifikuj("nc3_anc", cp.parse_cislo(hodnota), druh)
+        if barva:
+            return (_LETAKY_BARVA[barva], _LETAKY_TEXT[barva])
     return None
 
 
@@ -5613,12 +5619,17 @@ _LETAKY_DVE_MISTA_KEYS = {"Akční PC", "PC-akce"}
 _LETAKY_WIDE_KEYS = {"Název", "Dodavatel popis", "Dodavatel"}
 
 
-def _letaky_bunka_hodnota(klic, v):
+def _letaky_nc3_sjetina(klic, druh):
+    """True = NC3-ANC ze sjetiny finální sestavy (Kč) → formát čísla jako dopočítaný sloupec."""
+    return klic == _LETAKY_NC3_SLOUPEC and _letaky_nc3_kc(druh)
+
+
+def _letaky_bunka_hodnota(klic, v, druh="kontrolni"):
     """Hodnota buňky ze sjetiny pro AG Grid. None/NaN → prázdné; celá čísla bez „.0"
     (jinak AG zobrazí „Invalid Number"); sloupce _LETAKY_DVE_MISTA_KEYS zaokrouhlené
     na 2 místa jako Excel (nejdřív setřást float šum 3.1249999999999996 → 3.125, pak
     half-up → 3.13) a zůstávají číslem, aby fungovalo řazení."""
-    if klic in _LETAKY_DVE_MISTA_KEYS:
+    if klic in _LETAKY_DVE_MISTA_KEYS or _letaky_nc3_sjetina(klic, druh):
         if isinstance(v, str):
             try:
                 v = float(v.strip().replace(",", "."))
@@ -5638,7 +5649,7 @@ def _letaky_bunka_hodnota(klic, v):
     return v
 
 
-def _letaky_coldef_typ(klic, field):
+def _letaky_coldef_typ(klic, field, druh="kontrolni"):
     """Část coldefu AG Gridu podle typu sloupce ze sjetiny (zarovnání, 2 místa, šířka)."""
     cd = {}
     if klic in _LETAKY_NUM_KEYS:
@@ -5648,6 +5659,9 @@ def _letaky_coldef_typ(klic, field):
         cd[":valueFormatter"] = ("(p) => typeof p.value === 'number' "
                                  "? p.value.toFixed(2) : p.value")
         cd["cellClass"] = "tabular-nums"
+    if _letaky_nc3_sjetina(klic, druh):      # zápis jako _castka: „1,50", prázdné „—"
+        cd[":valueFormatter"] = ("(p) => typeof p.value === 'number' "
+                                 "? p.value.toFixed(2).replace('.', ',') : (p.value || '—')")
     if klic in _LETAKY_WIDE_KEYS:
         cd["maxWidth"] = 320
         cd["tooltipField"] = field
@@ -6386,7 +6400,9 @@ def _letaky_export_xlsx(pid):
                 num = cp.parse_cislo(hodnota)
                 if num is not None:
                     hodnota = num
-            ws.cell(row=i, column=j, value=hodnota)
+            c = ws.cell(row=i, column=j, value=hodnota)
+            if _letaky_nc3_sjetina(h, druh):
+                c.number_format = "0.00"
         for off, (key, _lbl, typ) in enumerate(comp):
             j = len(data_keys) + 1 + off
             # Do buňky jde vzorec (živý výpočet v Excelu); hodnota z DB jen jako
@@ -6434,13 +6450,16 @@ def _letaky_export_xlsx(pid):
         _cf(k2_l, "OR(" + ",".join(casti) + ")", fill_k2_hex, font_k2_hex)
     # 4) Dopočítané sloupce dle _letaky_pravidla(col, druh).
     excel_op = {">": ">", "<": "<", ">=": ">=", "<=": "<="}
-    for key, _lbl, _t in comp:
+    cile = [(comp_pis[key], key) for key, _lbl, _t in comp]
+    if druh == "finalni" and _LETAKY_NC3_SLOUPEC in data_keys:
+        cile.append((_pis(_LETAKY_NC3_SLOUPEC), "nc3_anc"))
+    for pis, key in cile:
         for op, prah, barva in _letaky_pravidla(key, druh):
             if op == "=":
                 podm = f"AND(ISNUMBER({{c}}),ABS({{c}}-({prah!r}))<1E-9)"
             else:
                 podm = f"AND(ISNUMBER({{c}}),{{c}}{excel_op[op]}{prah!r})"
-            _cf(comp_pis[key], podm, _LETAKY_BARVA[barva], _LETAKY_TEXT[barva])
+            _cf(pis, podm, _LETAKY_BARVA[barva], _LETAKY_TEXT[barva])
 
     ws.freeze_panes = "A2"
     last_col = openpyxl.utils.get_column_letter(len(headers))
@@ -6583,7 +6602,7 @@ def _nc3info_grid_radek(r, klice):
         g["_zby"], g["_zat"] = r["vyjadril"], _nc3info_kdy(r.get("vyjadreno"))
     hlidane = _letaky_hlidane_sloupce(kanal, "finalni")
     for i, k in enumerate(klice):
-        g[f"d_{i}"] = _letaky_bunka_hodnota(k, dd.get(k))
+        g[f"d_{i}"] = _letaky_bunka_hodnota(k, dd.get(k), "finalni")
         st = _letaky_bunka_styl(kanal, k, dd.get(k), "finalni") if k in hlidane else None
         if st:
             g["_nula"][f"d_{i}"] = list(st)
@@ -6633,7 +6652,8 @@ def _nc3info_export_xlsx(radky, klice):
             if isinstance(v, float) and v != v:      # NaN
                 v = None
             c = ws.cell(row=i, column=j, value=v)
-            if k in _LETAKY_DVE_MISTA_KEYS and isinstance(v, (int, float)):
+            if (k in _LETAKY_DVE_MISTA_KEYS or k == _LETAKY_NC3_SLOUPEC) \
+                    and isinstance(v, (int, float)):
                 c.number_format = "0.00"
             st = _letaky_bunka_styl(kanal, k, dd.get(k), "finalni")
             if k == k2_klic and r.get("k2_chyba"):
@@ -6734,7 +6754,7 @@ def _nc3info_view(user_id, user_name, prava):
                {"headerName": "Akce", "field": "akce"}]
     for i, k in enumerate(klice):
         cd = {"headerName": k, "field": f"d_{i}", "minWidth": 90}
-        cd.update(_letaky_coldef_typ(k, f"d_{i}"))
+        cd.update(_letaky_coldef_typ(k, f"d_{i}", "finalni"))
         if f"d_{i}" == k2_field:
             cd[":cellStyle"] = _LETAKY_CS_K2
         elif k in hlidane:
@@ -7157,6 +7177,8 @@ def _letaky_detail(pid, user_id, user_name, prava):
     kanal = p.get("kanal")
     nula_fieldy = {f"d_{i}": k for i, k in enumerate(poradi_klicu)
                    if k in _letaky_hlidane_sloupce(kanal, druh)}
+    # NC3-ANC se jen barví, do filtru vadných cen nepatří.
+    vadne_fieldy = {f: k for f, k in nula_fieldy.items() if k != _LETAKY_NC3_SLOUPEC}
 
     # Písmena sloupců z původního Excelu (grid řadí sloupce jinak než soubor, takže
     # bez písmene se „sloupec Q" v tabulce nedá dohledat).
@@ -7172,7 +7194,7 @@ def _letaky_detail(pid, user_id, user_name, prava):
         hlavicky[f"d_{i}"] = (k, pism)
         if pism:
             cd["headerTooltip"] = f"{k} — sloupec {pism} v původním souboru"
-        cd.update(_letaky_coldef_typ(k, f"d_{i}"))
+        cd.update(_letaky_coldef_typ(k, f"d_{i}", druh))
         if f"d_{i}" == k2_field:
             cd[":cellStyle"] = _CS_K2
         elif f"d_{i}" in nula_fieldy:
@@ -7190,7 +7212,7 @@ def _letaky_detail(pid, user_id, user_name, prava):
             dd = {}
         row = {"poradi": r["poradi"]}
         for i, k in enumerate(poradi_klicu):
-            row[f"d_{i}"] = _letaky_bunka_hodnota(k, dd.get(k))
+            row[f"d_{i}"] = _letaky_bunka_hodnota(k, dd.get(k), druh)
         row.update(_letaky_comp_bunky(r, druh))
         row["_k2bad"] = bool(r.get("k2_chyba"))
         row["_nula"] = {}
@@ -7209,9 +7231,10 @@ def _letaky_detail(pid, user_id, user_name, prava):
             return False
         if filtr["k2"] == "bad" and not d["_k2bad"]:
             return False
-        if filtr["nula"] == "ok" and d["_nula"]:
+        vadna = d["_nula"].keys() & vadne_fieldy.keys()
+        if filtr["nula"] == "ok" and vadna:
             return False
-        if filtr["nula"] == "bad" and not d["_nula"]:
+        if filtr["nula"] == "bad" and not vadna:
             return False
         for c in _SLOUPCE:
             f = filtr[c]
@@ -7249,9 +7272,9 @@ def _letaky_detail(pid, user_id, user_name, prava):
                   value="vse", on_change=lambda e: _set("k2", e.value)) \
             .props("outlined dense").classes("min-w-40")
         # Filtr nulových buněk — jen u kanálů, které mají hlídané sloupce (VO).
-        if nula_fieldy:
+        if vadne_fieldy:
             _nula_popis = " / ".join(
-                f"{k} ({pismena[k]})" if pismena.get(k) else k for k in nula_fieldy.values())
+                f"{k} ({pismena[k]})" if pismena.get(k) else k for k in vadne_fieldy.values())
             # Finální sestava hlídá i zápornou cenu, proto obecnější popisky.
             _opt_nula = ({"vse": "Nuly: vše", "ok": "Nuly: bez nuly", "bad": "Nuly: jen nulové"}
                          if druh != "finalni" else

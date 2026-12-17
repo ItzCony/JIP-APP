@@ -97,4 +97,43 @@ assert nc3.value == 1.5 and nc3.fill.fgColor.rgb.endswith("9DC3E6")
 apc = ws.cell(row=2, column=hlav.index("Akční PC") + 1)
 assert apc.value == 0 and apc.fill.fgColor.rgb.endswith("FEE2E2")
 assert ws.freeze_panes == "F2" and ws.auto_filter.ref.startswith("A1:")
+
+# NC3-ANC ze sjetiny (sloupec O) se ve finální sestavě barví stejně jako dopočítaný (V).
+for v in (1.5, 0.01, 0, -0.01, -0.02, -3, None, ""):
+    b = cp._letaky_klasifikuj("nc3_anc", cp.cp.parse_cislo(v), "finalni")
+    assert cp._letaky_bunka_styl("VO", "NC3-ANC", v, "finalni") == (
+        (cp._LETAKY_BARVA[b], cp._LETAKY_TEXT[b]) if b else None), v
+    assert cp._letaky_bunka_styl("VO", "NC3-ANC", v, "kontrolni") is None, v
+
+
+def _cf_export(druh):
+    """{hlavička: [(vzorec bez písmene sloupce, výplň, písmo)]} z exportu sestavy."""
+    d = {"K2": "4A", "NC": 11, "NC3": 10, "ANC": 8, "NC3-ANC": 2}
+    cp._letaky_pripad = lambda pid: {"id": pid, "druh": druh, "kanal": "VO", "nazev": "T",
+                                     "cislo": "F00001"}
+    cp._letaky_radky = lambda pid: [{"data_json": json.dumps(d), "nc3_anc": 2, "nc_anc": 0.1,
+                                     "rozdil_korekce": None, "akcni_prirazka": None}]
+    ws = openpyxl.load_workbook(io.BytesIO(cp._letaky_export_xlsx(1)[0])).active
+    h = [c.value for c in ws[1]]
+    assert ws.cell(2, h.index("NC3-ANC") + 1).number_format == (
+        "0.00" if druh == "finalni" else "General")
+    out = {}
+    for rozsah in ws.conditional_formatting:
+        pis = str(rozsah.sqref).split(":")[0].rstrip("0123456789")
+        out.setdefault(ws[f"{pis}1"].value, []).extend(
+            (r.formula[0].replace(f"{pis}2", "#"), r.dxf.fill.fgColor.rgb, r.dxf.font.color.rgb)
+            for r in rozsah.rules)
+    return out
+
+
+cf = _cf_export("finalni")
+assert len(cf["NC3-ANC"]) == 2 and cf["NC3-ANC"] == cf["NC3-ANC (Kč)"]
+assert "NC3-ANC" in _cf_export("kontrolni")      # dopočítaný; sloupec ze sjetiny bez formátu
+
+# Formát čísla: 2 místa, v gridu zůstává číslem (řazení); kontrolní sestava beze změny.
+assert cp._letaky_bunka_hodnota("NC3-ANC", "1,499999999999", "finalni") == 1.5
+assert cp._letaky_bunka_hodnota("NC3-ANC", None, "finalni") == ""
+assert cp._letaky_bunka_hodnota("NC3-ANC", 0.0512) == 0.0512
+assert ":valueFormatter" in cp._letaky_coldef_typ("NC3-ANC", "d_1", "finalni")
+assert ":valueFormatter" not in cp._letaky_coldef_typ("NC3-ANC", "d_1")
 print("OK")
